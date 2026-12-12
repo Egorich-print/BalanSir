@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use balansir_common::{Capabilities, DriverError, DriverId, HealthStatus};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use std::process::Child;
+use tokio::process::Child;
 
 use crate::driver::ComponentDriver;
 
@@ -219,6 +219,173 @@ fn transport_network(config: &XrayConfig) -> &'static str {
     }
 }
 
+/// Build the `streamSettings` object for one outbound. Shared by the
+/// single-outbound and multi-outbound (multi-VPN) config generators so the
+/// transport/TLS encoding lives in exactly one place.
+pub(crate) fn stream_settings(cfg: &XrayConfig) -> serde_json::Map<String, serde_json::Value> {
+    let mut stream = serde_json::Map::new();
+    stream.insert("network".into(), serde_json::json!(transport_network(cfg)));
+    let (security, security_settings) = match &cfg.security {
+        XraySecurity::None => ("none", None),
+        XraySecurity::Tls(tls) => {
+            let mut settings = serde_json::Map::new();
+            settings.insert("serverName".into(), serde_json::json!(tls.server_name));
+            // Xray ≥26 removed `allowInsecure`; pinning is the supported path.
+            if let Some(pcs) = &tls.pinned_peer_cert_sha256 {
+                if !pcs.trim().is_empty() {
+                    settings.insert("pinnedPeerCertSha256".into(), serde_json::json!(pcs));
+                }
+            }
+            if let Some(vcn) = &tls.verify_peer_cert_by_name {
+                if !vcn.trim().is_empty() {
+                    settings.insert("verifyPeerCertByName".into(), serde_json::json!(vcn));
+                }
+            }
+            ("tls", Some(settings))
+        }
+        XraySecurity::Reality(r) => {
+            let mut settings = serde_json::Map::new();
+            settings.insert("serverName".into(), serde_json::json!(r.server_name));
+            settings.insert("fingerprint".into(), serde_json::json!(r.fingerprint));
+            settings.insert("publicKey".into(), serde_json::json!(r.public_key));
+            if !r.short_id.is_empty() {
+                settings.insert("shortId".into(), serde_json::json!(r.short_id));
+            }
+            if !r.spider_x.is_empty() {
+                settings.insert("spiderX".into(), serde_json::json!(r.spider_x));
+            }
+            ("reality", Some(settings))
+        }
+    };
+    stream.insert("security".into(), serde_json::json!(security));
+    if let Some(settings) = security_settings {
+        let key = match security {
+            "tls" => "tlsSettings",
+            "reality" => "realitySettings",
+            _ => "tlsSettings",
+        };
+        stream.insert(key.into(), serde_json::Value::Object(settings));
+    }
+    match &cfg.transport {
+        XrayTransport::WebSocket { path, host } => {
+            let mut ws = serde_json::json!({ "path": path });
+            if let Some(host) = host {
+                if !host.is_empty() {
+                    ws["headers"] = serde_json::json!({ "Host": host });
+                }
+            }
+            stream.insert("wsSettings".into(), ws);
+        }
+        XrayTransport::Grpc { service_name } => {
+            stream.insert(
+                "grpcSettings".into(),
+                serde_json::json!({ "serviceName": service_name }),
+            );
+        }
+        XrayTransport::HttpUpgrade { path, host } => {
+            let mut hu = serde_json::json!({ "path": path });
+            if let Some(host) = host {
+                if !host.is_empty() {
+                    hu["host"] = serde_json::json!(host);
+                }
+            }
+            stream.insert("httpupgradeSettings".into(), hu);
+        }
+        XrayTransport::Xhttp {
+            path,
+            host,
+            mode,
+            extra,
+        } => {
+            let mut xh = serde_json::Map::new();
+            xh.insert("path".into(), serde_json::json!(path));
+            if let Some(host) = host {
+                if !host.is_empty() {
+                    xh.insert("host".into(), serde_json::json!(host));
+                }
+            }
+            if let Some(mode) = mode {
+                if !mode.is_empty() {
+                    xh.insert("mode".into(), serde_json::json!(mode));
+                }
+            }
+            if let Some(extra) = extra {
+                if !extra.is_empty() {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(extra) {
+                        xh.insert("extra".into(), parsed);
+                    }
+                }
+            }
+            stream.insert("xhttpSettings".into(), serde_json::Value::Object(xh));
+        }
+        XrayTransport::Tcp => {}
+    }
+    stream
+}
+
+/// Build a VLESS proxy outbound with an explicit tag (multi-VPN routing target).
+pub(crate) fn vless_outbound(cfg: &XrayConfig, tag: &str) -> serde_json::Value {
+    let mut user = serde_json::Map::new();
+    user.insert("id".into(), serde_json::json!(cfg.uuid.expose_secret()));
+    user.insert("encryption".into(), serde_json::json!("none"));
+    if let Some(flow) = &cfg.flow {
+        if !flow.is_empty() {
+            user.insert("flow".into(), serde_json::json!(flow));
+        }
+    }
+    serde_json::json!({
+        "protocol": "vless",
+        "tag": tag,
+        "settings": {
+            "vnext": [{
+                "address": cfg.server,
+                "port": cfg.port,
+                "users": [ serde_json::Value::Object(user) ]
+            }]
+        },
+        "streamSettings": serde_json::Value::Object(stream_settings(cfg))
+    })
+}
+
+/// The three local inbounds every BalanSir xray process exposes (SOCKS, HTTP,
+/// transparent TPROXY on 7443).
+pub(crate) fn base_inbounds(socks_port: u16, http_port: u16) -> serde_json::Value {
+    serde_json::json!([
+        {
+            "tag": "socks-in",
+            "listen": "0.0.0.0",
+            "port": socks_port,
+            "protocol": "socks",
+            "settings": { "udp": true }
+        },
+        {
+            "tag": "http-in",
+            "listen": "0.0.0.0",
+            "port": http_port,
+            "protocol": "http"
+        },
+        {
+            "tag": "transparent-in",
+            "listen": "0.0.0.0",
+            "port": 7443,
+            "protocol": "dokodemo-door",
+            "settings": {
+                "network": "tcp,udp",
+                "followRedirect": true
+            },
+            "streamSettings": {
+                "security": "none",
+                "sockopt": { "tproxy": "redirect" }
+            },
+            "sniffing": {
+                "enabled": true,
+                "destOverride": ["http", "tls"],
+                "routeOnly": false
+            }
+        }
+    ])
+}
+
 /// Xray process manager
 pub struct XrayDriver {
     id: DriverId,
@@ -226,6 +393,11 @@ pub struct XrayDriver {
     health: HealthStatus,
     config_path: Option<String>,
     child: Option<Child>,
+    /// Pre-rendered config JSON (multi-outbound / multi-VPN). When set,
+    /// `generate_config` returns it verbatim — the topology was validated by
+    /// the generator — and `XrayConfig::validate` is skipped (the
+    /// representative `config` is one outbound, not the whole topology).
+    prebuilt_config: Option<String>,
 }
 
 impl XrayDriver {
@@ -236,172 +408,60 @@ impl XrayDriver {
             health: HealthStatus::Unknown,
             config_path: None,
             child: None,
+            prebuilt_config: None,
         }
     }
 
-    /// Generate a complete, valid Xray runtime config for the endpoint.
-    /// Honors the configured transport, TLS parameters, flow, and local
-    /// inbound ports. Built with `serde_json` so the output is always valid
-    /// JSON (no string-interpolation injection from config values).
+    /// Run a pre-rendered xray config (multi-outbound, true multi-VPN). The
+    /// `config` is a representative outbound used only for the local SOCKS
+    /// probe endpoint and the display label.
+    pub fn new_prebuilt(id: DriverId, config: XrayConfig, rendered: String) -> Self {
+        Self {
+            id,
+            config,
+            health: HealthStatus::Unknown,
+            config_path: None,
+            child: None,
+            prebuilt_config: Some(rendered),
+        }
+    }
+
+    /// Generate the xray runtime config: the prebuilt JSON in multi-outbound
+    /// mode, otherwise a single-outbound config honoring the transport/TLS.
+    /// Built with `serde_json` so the output is always valid JSON (no
+    /// string-interpolation injection from config values).
     fn generate_config(&self) -> String {
+        if let Some(rendered) = &self.prebuilt_config {
+            return rendered.clone();
+        }
         let cfg = &self.config;
+        let vless = vless_outbound(cfg, "proxy");
 
-        let mut stream = serde_json::Map::new();
-        stream.insert("network".into(), serde_json::json!(transport_network(cfg)));
-        let (security, security_settings) = match &cfg.security {
-            XraySecurity::None => ("none", None),
-            XraySecurity::Tls(tls) => {
-                let mut settings = serde_json::Map::new();
-                settings.insert("serverName".into(), serde_json::json!(tls.server_name));
-                // Xray ≥26 removed `allowInsecure`; pinning is the supported
-                // path. Emit only the pin/verify fields when configured.
-                if let Some(pcs) = &tls.pinned_peer_cert_sha256 {
-                    if !pcs.trim().is_empty() {
-                        settings.insert("pinnedPeerCertSha256".into(), serde_json::json!(pcs));
-                    }
-                }
-                if let Some(vcn) = &tls.verify_peer_cert_by_name {
-                    if !vcn.trim().is_empty() {
-                        settings.insert("verifyPeerCertByName".into(), serde_json::json!(vcn));
-                    }
-                }
-                ("tls", Some(settings))
-            }
-            XraySecurity::Reality(r) => {
-                let mut settings = serde_json::Map::new();
-                settings.insert("serverName".into(), serde_json::json!(r.server_name));
-                settings.insert("fingerprint".into(), serde_json::json!(r.fingerprint));
-                settings.insert("publicKey".into(), serde_json::json!(r.public_key));
-                if !r.short_id.is_empty() {
-                    settings.insert("shortId".into(), serde_json::json!(r.short_id));
-                }
-                if !r.spider_x.is_empty() {
-                    settings.insert("spiderX".into(), serde_json::json!(r.spider_x));
-                }
-                ("reality", Some(settings))
-            }
+        // Split tunnel: when geo_domains are configured, the direct (freedom)
+        // outbound comes FIRST so it is the default for all traffic, and only
+        // the listed domains route through the VPN. Without geo_domains, the
+        // proxy is the only outbound (legacy: everything proxied goes via VPN).
+        let outbounds = if cfg.geo_domains.is_empty() {
+            vec![vless]
+        } else {
+            vec![
+                serde_json::json!({ "protocol": "freedom", "tag": "direct" }),
+                vless,
+            ]
         };
-        stream.insert("security".into(), serde_json::json!(security));
-        if let Some(settings) = security_settings {
-            let key = match security {
-                "tls" => "tlsSettings",
-                "reality" => "realitySettings",
-                _ => "tlsSettings",
-            };
-            stream.insert(key.into(), serde_json::Value::Object(settings));
-        }
-        match &cfg.transport {
-            XrayTransport::WebSocket { path, host } => {
-                let mut ws = serde_json::json!({ "path": path });
-                if let Some(host) = host {
-                    if !host.is_empty() {
-                        ws["headers"] = serde_json::json!({ "Host": host });
-                    }
-                }
-                stream.insert("wsSettings".into(), ws);
-            }
-            XrayTransport::Grpc { service_name } => {
-                stream.insert(
-                    "grpcSettings".into(),
-                    serde_json::json!({ "serviceName": service_name }),
-                );
-            }
-            XrayTransport::HttpUpgrade { path, host } => {
-                let mut hu = serde_json::json!({ "path": path });
-                if let Some(host) = host {
-                    if !host.is_empty() {
-                        hu["host"] = serde_json::json!(host);
-                    }
-                }
-                stream.insert("httpupgradeSettings".into(), hu);
-            }
-            XrayTransport::Xhttp {
-                path,
-                host,
-                mode,
-                extra,
-            } => {
-                // XHTTP settings: path (required), optional host/mode and
-                // optional `extra` JSON (e.g. {"maxConcurrency":8}). Emitted
-                // via serde so no string interpolation can break the JSON.
-                let mut xh = serde_json::Map::new();
-                xh.insert("path".into(), serde_json::json!(path));
-                if let Some(host) = host {
-                    if !host.is_empty() {
-                        xh.insert("host".into(), serde_json::json!(host));
-                    }
-                }
-                if let Some(mode) = mode {
-                    if !mode.is_empty() {
-                        xh.insert("mode".into(), serde_json::json!(mode));
-                    }
-                }
-                if let Some(extra) = extra {
-                    if !extra.is_empty() {
-                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(extra) {
-                            xh.insert("extra".into(), parsed);
-                        }
-                    }
-                }
-                stream.insert("xhttpSettings".into(), serde_json::Value::Object(xh));
-            }
-            XrayTransport::Tcp => {}
-        }
-
-        let mut user = serde_json::Map::new();
-        user.insert("id".into(), serde_json::json!(cfg.uuid.expose_secret()));
-        user.insert("encryption".into(), serde_json::json!("none"));
-        if let Some(flow) = &cfg.flow {
-            if !flow.is_empty() {
-                user.insert("flow".into(), serde_json::json!(flow));
-            }
-        }
 
         let config = serde_json::json!({
             "log": { "loglevel": "warning" },
-            "inbounds": [
-                {
-                    "listen": "127.0.0.1",
-                    "port": cfg.socks_port,
-                    "protocol": "socks",
-                    "settings": { "udp": true }
-                },
-                {
-                    "listen": "127.0.0.1",
-                    "port": cfg.http_port,
-                    "protocol": "http"
-                }
-            ],
-            "outbounds": serde_json::Value::Array({
-                let vless = serde_json::json!({
-                    "protocol": "vless",
-                    "tag": "proxy",
-                    "settings": {
-                        "vnext": [{
-                            "address": cfg.server,
-                            "port": cfg.port,
-                            "users": [ serde_json::Value::Object(user) ]
-                        }]
-                    },
-                    "streamSettings": serde_json::Value::Object(stream)
-                });
-                // Split tunnel: when geo_domains are configured, the direct
-                // (freedom) outbound comes FIRST so it is the default for all
-                // traffic, and only the listed domains route through the VPN.
-                // Without geo_domains, the proxy is the only outbound (legacy:
-                // everything proxied goes through the VPN).
-                if cfg.geo_domains.is_empty() {
-                    vec![vless]
-                } else {
-                    vec![
-                        serde_json::json!({ "protocol": "freedom", "tag": "direct" }),
-                        vless,
-                    ]
-                }
-            }),
+            "inbounds": base_inbounds(cfg.socks_port, cfg.http_port),
+            "outbounds": outbounds,
             "dns": { "queryStrategy": "UseIP" },
             "routing": {
                 "rules": [
+                    {
+                        "type": "field",
+                        "inboundTag": ["transparent-in"],
+                        "outboundTag": "proxy"
+                    },
                     {
                         "type": "field",
                         "domain": cfg.geo_domains,
@@ -428,7 +488,7 @@ impl XrayDriver {
             .unwrap_or(self.config.server.as_str())
     }
 
-    fn start_process(&mut self, config_path: &str) -> Result<(), DriverError> {
+    async fn start_process(&mut self, config_path: &str) -> Result<(), DriverError> {
         let xray_path = balansir_common::paths::resolve_bin("xray")
             .or_else(|| balansir_common::paths::resolve_bin("xray-core"))
             .ok_or_else(|| DriverError::BinaryNotFound("xray".into()))?;
@@ -436,12 +496,16 @@ impl XrayDriver {
         // Go runtime memory guardrails
         // GOMEMLIMIT: Hard memory limit (triggers GC before OOM)
         // GOGC: Trigger GC more aggressively (30% instead of default 100%)
-        let child = std::process::Command::new(&xray_path)
+        // `kill_on_drop` guarantees the child dies with the driver even if Drop
+        // cannot await. Uses the async process spawn so a fork+exec never blocks
+        // the single-threaded daemon runtime (H5).
+        let child = tokio::process::Command::new(&xray_path)
             .args(["run", "-c", config_path])
             .env("GOMEMLIMIT", "48MiB")
             .env("GOGC", "30")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .map_err(|e| DriverError::StartFailed(format!("Failed to start xray: {}", e)))?;
 
@@ -451,19 +515,17 @@ impl XrayDriver {
         Ok(())
     }
 
-    fn stop_process(&mut self) -> Result<(), DriverError> {
+    async fn stop_process(&mut self) -> Result<(), DriverError> {
         if let Some(mut child) = self.child.take() {
             child
                 .kill()
+                .await
                 .map_err(|e| DriverError::StopFailed(format!("Failed to kill xray: {}", e)))?;
-            child
-                .wait()
-                .map_err(|e| DriverError::StopFailed(format!("Failed to wait xray: {}", e)))?;
+            let _ = child.wait().await;
         }
 
-        if let Some(ref path) = self.config_path {
-            let _ = std::fs::remove_file(path);
-            self.config_path = None;
+        if let Some(path) = self.config_path.take() {
+            let _ = tokio::fs::remove_file(path).await;
         }
 
         Ok(())
@@ -473,8 +535,9 @@ impl XrayDriver {
 impl Drop for XrayDriver {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            // Drop cannot await; `start_kill` (SIGKILL) plus `kill_on_drop`
+            // reaps the child.
+            let _ = child.start_kill();
         }
     }
 }
@@ -494,7 +557,9 @@ impl ComponentDriver for XrayDriver {
     }
 
     async fn start(&mut self) -> Result<(), DriverError> {
-        self.config.validate()?;
+        if self.prebuilt_config.is_none() {
+            self.config.validate()?;
+        }
         tracing::info!("Starting Xray driver: {}", self.config.server);
 
         let config = zeroize::Zeroizing::new(self.generate_config());
@@ -503,7 +568,7 @@ impl ComponentDriver for XrayDriver {
                 .into_os_string()
                 .into_string()
                 .map_err(|_| DriverError::StartFailed("non-UTF8 secret path".into()))?;
-        self.start_process(&path)?;
+        self.start_process(&path).await?;
 
         self.health = HealthStatus::Healthy;
         tracing::info!("Xray driver started");
@@ -512,7 +577,7 @@ impl ComponentDriver for XrayDriver {
 
     async fn stop(&mut self) -> Result<(), DriverError> {
         tracing::info!("Stopping Xray driver");
-        self.stop_process()?;
+        self.stop_process().await?;
         crate::secrets::remove_secret(&crate::secrets::secret_path(
             &self.id.as_u32().to_string(),
             "xray",
@@ -532,7 +597,10 @@ impl ComponentDriver for XrayDriver {
         // 1. The process must be alive. `kill(pid, 0)` is a liveness probe
         //    that needs no mutable handle to the Child.
         let alive = match &self.child {
-            Some(child) => unsafe { libc::kill(child.id() as i32, 0) == 0 },
+            Some(child) => child
+                .id()
+                .map(|pid| unsafe { libc::kill(pid as i32, 0) == 0 })
+                .unwrap_or(false),
             None => false,
         };
         if !alive {
@@ -540,10 +608,17 @@ impl ComponentDriver for XrayDriver {
         }
         // 2. The local SOCKS inbound must actually accept connections: a real
         //    liveness probe through the proxy stack, not just a pid check.
+        //    Async connect with a bounded timeout (a blocking connect would
+        //    stall the single-threaded runtime under H5).
         let addr = self.config.socks_socket_addr();
-        match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(750)) {
-            Ok(_) => HealthStatus::Healthy,
-            Err(_) => HealthStatus::Degraded { reason: 2 },
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(750),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            Ok(Ok(_)) => HealthStatus::Healthy,
+            _ => HealthStatus::Degraded { reason: 2 },
         }
     }
 }
@@ -621,6 +696,14 @@ mod tests {
         assert!(cfg.validate().is_ok());
     }
 
+    /// Multi-outbound mode: a pre-rendered config is returned verbatim.
+    #[test]
+    fn prebuilt_config_is_returned_verbatim() {
+        let rendered = r#"{"outbounds":[{"protocol":"freedom","tag":"direct"}]}"#.to_string();
+        let driver = XrayDriver::new_prebuilt(DriverId::Xray, sample_config(), rendered.clone());
+        assert_eq!(driver.generate_config(), rendered);
+    }
+
     #[test]
     fn generate_config_honors_transport_and_tls() {
         let mut cfg = sample_config();
@@ -684,7 +767,7 @@ mod tests {
         assert_eq!(out["streamSettings"]["security"], "none");
         assert_eq!(json["inbounds"][0]["port"], 10808);
         assert_eq!(json["inbounds"][1]["port"], 10809);
-        assert_eq!(json["inbounds"][0]["listen"], "127.0.0.1");
+        assert_eq!(json["inbounds"][0]["listen"], "0.0.0.0");
     }
 
     #[test]
@@ -750,11 +833,12 @@ mod tests {
         assert_eq!(outbounds[1]["protocol"], "vless");
         assert_eq!(outbounds[1]["tag"], "proxy");
 
-        // Routing: only geo domains go through the proxy.
+        // Routing: transparent-in → proxy + geo domains → proxy.
         let rules = json["routing"]["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 1);
+        assert_eq!(rules.len(), 2);
         assert_eq!(rules[0]["outboundTag"], "proxy");
-        let domains = rules[0]["domain"].as_array().unwrap();
+        assert_eq!(rules[1]["outboundTag"], "proxy");
+        let domains = rules[1]["domain"].as_array().unwrap();
         assert!(domains.contains(&serde_json::json!("spotify.com")));
         assert!(domains.contains(&serde_json::json!("gemini.google.com")));
     }

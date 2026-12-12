@@ -231,23 +231,23 @@ impl UpnpManager {
         let method = parts.next().unwrap_or("").to_string();
         let path = parts.next().unwrap_or("/").to_string();
 
-        // Read the body if Content-Length is present.
-        let content_length: usize = lines
-            .filter_map(|l| {
-                let lower = l.trim().to_ascii_lowercase();
-                lower.strip_prefix("content-length:").map(|v| v.to_string())
-            })
-            .find_map(|v| v.trim().parse().ok())
-            .unwrap_or(0);
-        let mut body = Vec::with_capacity(content_length);
+        // Read the body if Content-Length is present. `None` = declared body
+        // exceeds MAX_BODY (rejected) so we never pre-allocate gigabytes.
+        let Some(declared) = declared_content_length(&header) else {
+            let _ = stream
+                .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            return;
+        };
+        let mut body = Vec::with_capacity(declared);
         body.extend_from_slice(&buf[header_end + 4..]);
-        while body.len() < content_length {
+        while body.len() < declared {
             match stream.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => body.extend_from_slice(&chunk[..n]),
             }
         }
-        let body = String::from_utf8_lossy(&body[..content_length.min(body.len())]).to_string();
+        let body = String::from_utf8_lossy(&body[..declared.min(body.len())]).to_string();
 
         let (status, payload) = self.dispatch(&method, &path, &body);
         let _ = write_http_response(stream, status, &payload).await;
@@ -554,6 +554,25 @@ impl UpnpManager {
 
 const STATUS_OK: &str = "200 OK";
 const STATUS_NOT_FOUND: &str = "404 Not Found";
+/// SOAP control bodies are tiny; cap the declared `Content-Length` so a LAN
+/// client cannot pre-allocate gigabytes (`Vec::with_capacity`) and OOM a 1 GB
+/// device. Header reads are already capped at 16 KiB above.
+const MAX_BODY: usize = 64 * 1024;
+
+/// Parse a request's declared `Content-Length` from its header block. Returns
+/// `None` when it exceeds `MAX_BODY` (the caller replies 413). A missing or
+/// unparseable header is `Some(0)`.
+fn declared_content_length(header: &str) -> Option<usize> {
+    let declared: usize = header
+        .lines()
+        .filter_map(|l| {
+            let lower = l.trim().to_ascii_lowercase();
+            lower.strip_prefix("content-length:").map(|v| v.to_string())
+        })
+        .find_map(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    (declared <= MAX_BODY).then_some(declared)
+}
 
 fn soap_response(action: &str) -> String {
     format!(
@@ -640,6 +659,29 @@ mod tests {
         )
     }
 
+    /// C5: a declared body larger than MAX_BODY is rejected (413), never
+    /// pre-allocated — a LAN client must not be able to OOM the device.
+    #[test]
+    fn content_length_is_capped() {
+        assert_eq!(declared_content_length("GET / HTTP/1.1\r\n"), Some(0));
+        assert_eq!(
+            declared_content_length("POST /x HTTP/1.1\r\nContent-Length: 512\r\n"),
+            Some(512)
+        );
+        assert_eq!(
+            declared_content_length("POST /x HTTP/1.1\r\ncontent-length: 2000000000\r\n"),
+            None,
+            "oversized body must be rejected"
+        );
+        assert_eq!(
+            declared_content_length(&format!(
+                "POST /x HTTP/1.1\r\nContent-Length: {MAX_BODY}\r\n"
+            )),
+            Some(MAX_BODY),
+            "boundary is inclusive"
+        );
+    }
+
     #[test]
     fn lan_peer_detection() {
         let m = manager();
@@ -724,7 +766,7 @@ mod tests {
         let (status, resp) = m.handle_soap(body);
         assert_eq!(status, STATUS_OK);
         assert!(resp.contains("AddPortMappingResponse"));
-        let table = m.mappings.lock().unwrap();
+        let table = m.mappings.lock().unwrap_or_else(|e| e.into_inner());
         let m2 = table.get(&(8080, "tcp".to_string())).unwrap();
         assert_eq!(m2.internal_port, 80);
         assert_eq!(m2.internal_ip.to_string(), "192.168.3.10");
@@ -745,6 +787,10 @@ mod tests {
         </u:DeletePortMapping></s:Body>"#;
         let (status, _) = m.handle_soap(del);
         assert_eq!(status, STATUS_OK);
-        assert!(m.mappings.lock().unwrap().is_empty());
+        assert!(m
+            .mappings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
     }
 }

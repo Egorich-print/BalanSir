@@ -62,7 +62,14 @@ pub struct PooledProfile {
     pub last_failure_ms: i64,
     /// Unix ms the profile was last selected as active.
     pub last_selected_ms: i64,
+    /// Policy-routing table for this profile's egress (multi-VPN, M12). Assigned
+    /// by `VpnPool::assign_egress_tables`; targeted by per-domain `route_table`
+    /// policy rules.
+    pub egress_table: Option<u32>,
 }
+
+/// Routing tables the kernel reserves; never auto-assign them to an egress.
+pub const RESERVED_ROUTING_TABLES: &[u32] = &[0, 253, 254, 255];
 
 /// Why a profile was excluded from selection (explainability).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -119,6 +126,17 @@ fn path_config(config: &PoolConfig) -> PathHealthConfig {
     }
 }
 
+/// Next routing table number at/after `*cursor` that is neither kernel-reserved
+/// nor already used; advances the cursor past it.
+fn next_free_table(cursor: &mut u32, used: &std::collections::HashSet<u32>) -> u32 {
+    while RESERVED_ROUTING_TABLES.contains(cursor) || used.contains(cursor) {
+        *cursor += 1;
+    }
+    let table = *cursor;
+    *cursor += 1;
+    table
+}
+
 impl VpnPool {
     /// Create an empty pool with the given config.
     pub fn new(config: PoolConfig) -> Self {
@@ -152,6 +170,7 @@ impl VpnPool {
                 tracker: PathHealth::new(path_config(&self.config)),
                 last_failure_ms: 0,
                 last_selected_ms: 0,
+                egress_table: None,
             })
             .collect();
         // If the old active profile is gone, clear it.
@@ -181,6 +200,51 @@ impl VpnPool {
 
     pub fn active(&self) -> Option<&str> {
         self.active.as_deref()
+    }
+
+    /// The policy-routing table assigned to a profile's egress, if any.
+    pub fn egress_table(&self, profile_id: &str) -> Option<u32> {
+        self.profile(profile_id).and_then(|p| p.egress_table)
+    }
+
+    /// Assign a distinct policy-routing table to every profile (multi-VPN,
+    /// M12).
+    ///
+    /// Existing assignments are preserved; unassigned profiles receive the next
+    /// free table starting at `base`, deterministically in pool order, skipping
+    /// the kernel-reserved tables. Returns an error — changing nothing — when an
+    /// existing assignment is reserved or duplicated, so two egresses can never
+    /// share a routing table. The assigned numbers are what per-domain
+    /// `route_table` policy rules target.
+    pub fn assign_egress_tables(&mut self, base: u32) -> Result<(), String> {
+        if base == 0 {
+            return Err("egress table base must be >= 1".into());
+        }
+        let mut used: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for p in &self.profiles {
+            if let Some(t) = p.egress_table {
+                if RESERVED_ROUTING_TABLES.contains(&t) {
+                    return Err(format!(
+                        "profile {}: egress table {t} is reserved",
+                        p.profile.profile_id
+                    ));
+                }
+                if !used.insert(t) {
+                    return Err(format!(
+                        "egress table {t} is assigned to more than one profile"
+                    ));
+                }
+            }
+        }
+        let mut cursor = base;
+        for p in &mut self.profiles {
+            if p.egress_table.is_none() {
+                let table = next_free_table(&mut cursor, &used);
+                used.insert(table);
+                p.egress_table = Some(table);
+            }
+        }
+        Ok(())
     }
 
     /// Record a health sample for a profile from the unified `PathSample`
@@ -485,6 +549,7 @@ impl VpnPool {
                     let mut h = p.health.clone();
                     h.profile_id = p.profile.profile_id.clone();
                     h.label = p.profile.label.clone();
+                    h.egress_table = p.egress_table;
                     h
                 })
                 .collect(),
@@ -545,6 +610,47 @@ mod tests {
     fn populate(pool: &mut VpnPool, hosts: &[(&str, u16)]) {
         let profiles: Vec<_> = hosts.iter().map(|(h, p)| vless(h, *p)).collect();
         pool.atomic_replace(profiles, TS).unwrap();
+    }
+
+    /// M12 multi-VPN: each profile gets a distinct, deterministic egress table,
+    /// skipping the kernel-reserved numbers, and the assignment lands in the
+    /// snapshot so per-domain `route_table` rules can target it.
+    #[test]
+    fn egress_tables_are_distinct_and_exposed() {
+        let mut pool = VpnPool::new(test_config());
+        populate(&mut pool, &[("a.example.com", 443), ("b.example.com", 443)]);
+
+        // base 254 is reserved (main) — the allocator must skip it.
+        pool.assign_egress_tables(254).unwrap();
+
+        let ids: Vec<String> = pool
+            .profiles()
+            .iter()
+            .map(|p| p.profile.profile_id.clone())
+            .collect();
+        let t0 = pool.egress_table(&ids[0]).unwrap();
+        let t1 = pool.egress_table(&ids[1]).unwrap();
+        assert_ne!(t0, t1, "two egresses must not share a routing table");
+        assert!(!RESERVED_ROUTING_TABLES.contains(&t0));
+        assert!(!RESERVED_ROUTING_TABLES.contains(&t1));
+        assert_eq!(t0, 256, "first free table after reserved 254/255");
+        assert_eq!(t1, 257);
+
+        // Idempotent: a second assignment preserves what is already set.
+        pool.assign_egress_tables(254).unwrap();
+        assert_eq!(pool.egress_table(&ids[0]), Some(t0));
+        assert_eq!(pool.egress_table(&ids[1]), Some(t1));
+
+        // The snapshot carries the table for the WebUI / operators.
+        let snap = pool.snapshot(TS);
+        assert_eq!(snap.profiles[0].egress_table, Some(t0));
+    }
+
+    #[test]
+    fn egress_table_base_zero_is_rejected() {
+        let mut pool = VpnPool::new(test_config());
+        populate(&mut pool, &[("a.example.com", 443)]);
+        assert!(pool.assign_egress_tables(0).is_err());
     }
 
     fn sample_healthy() -> PathSample {

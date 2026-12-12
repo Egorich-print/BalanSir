@@ -162,21 +162,24 @@ impl Coordinator {
 
     /// Human-observable progress (FSM state).
     pub fn progress(&self) -> ReconcileProgress {
-        self.progress.lock().unwrap().clone()
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn enter(&self, state: CoordinatorState) {
-        *self.progress.lock().unwrap() = ReconcileProgress {
+        *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = ReconcileProgress {
             state: state.into(),
             step_index: 0,
         };
-        *self.state.lock().unwrap() = state;
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = state;
     }
 
     /// Apply a validated FSM transition; ignore illegal ticks (should not
     /// happen in a well-formed flow).
     fn advance(&self, event: ControlEvent) {
-        let cur = *self.state.lock().unwrap();
+        let cur = *self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((next, _)) = cur.transition(event) {
             self.enter(next);
         }
@@ -292,11 +295,9 @@ impl Coordinator {
         }
 
         // ----- Pre-execution snapshot for rollback / recovery -----
-        let snapshot = Snapshot::new(
-            desired.clone(),
-            actual,
-            PlanMetadata::new(plan.generation_before),
-        );
+        // `desired`/`actual` are `Arc`s from the providers, so the snapshot
+        // shares the same allocations — no full-state clone per reconcile (M2).
+        let snapshot = Snapshot::new(desired, actual, PlanMetadata::new(plan.generation_before));
         if let Err(e) = self.config.snapshot_store.save(&snapshot).await {
             return self.fail(e).await;
         }

@@ -17,25 +17,26 @@ use crate::reconciliation::reconciler::ExecutorAdapter;
 
 /// Reads the mutable desired-state handle for the coordinator.
 pub struct DaemonDesiredProvider {
-    pub desired: Arc<tokio::sync::Mutex<DesiredState>>,
+    pub desired: Arc<tokio::sync::Mutex<Arc<DesiredState>>>,
 }
 
 #[async_trait::async_trait]
 impl DesiredProvider for DaemonDesiredProvider {
-    async fn desired(&self) -> ControlResult<DesiredState> {
-        Ok(self.desired.lock().await.clone())
+    async fn desired(&self) -> ControlResult<Arc<DesiredState>> {
+        // Cheap Arc clone — no full-state copy per reconcile (TECH_DEBT M2).
+        Ok(Arc::clone(&*self.desired.lock().await))
     }
 }
 
 /// Provides the actual state to the coordinator (StateProvider).
 pub struct DaemonActualStore {
-    pub actual: Arc<tokio::sync::Mutex<ActualState>>,
+    pub actual: Arc<tokio::sync::Mutex<Arc<ActualState>>>,
 }
 
 #[async_trait::async_trait]
 impl StateProvider for DaemonActualStore {
-    async fn actual(&self) -> ControlResult<ActualState> {
-        Ok(self.actual.lock().await.clone())
+    async fn actual(&self) -> ControlResult<Arc<ActualState>> {
+        Ok(Arc::clone(&*self.actual.lock().await))
     }
 }
 
@@ -43,7 +44,7 @@ impl StateProvider for DaemonActualStore {
 /// mirrors applied rules into the shared actual-state handle.
 pub struct DaemonExecutorAdapter {
     pub executor: Arc<dyn ExecutorAdapter>,
-    pub actual: Arc<tokio::sync::Mutex<ActualState>>,
+    pub actual: Arc<tokio::sync::Mutex<Arc<ActualState>>>,
 }
 
 #[async_trait::async_trait]
@@ -70,7 +71,9 @@ impl Executor for DaemonExecutorAdapter {
                     match self.executor.remove_rule(*rule_id).await {
                         ActionResult::Applied { .. } | ActionResult::AlreadyApplied => {
                             let mut actual = self.actual.lock().await;
-                            actual.active_rules.retain(|r| r.id != *rule_id);
+                            Arc::make_mut(&mut actual)
+                                .active_rules
+                                .retain(|r| r.id != *rule_id);
                             succeeded += 1;
                         }
                         ActionResult::Failed { message, .. } => {
@@ -118,6 +121,7 @@ impl DaemonExecutorAdapter {
         match self.executor.execute(&request).await {
             ActionResult::Applied { rule_id, .. } => {
                 let mut actual = self.actual.lock().await;
+                let actual = Arc::make_mut(&mut actual);
                 actual.active_rules.retain(|r| r.id != rule.id);
                 actual.active_rules.push(ActualRule {
                     id: rule.id,
@@ -173,7 +177,7 @@ impl ExecutorAdapter for PendingMechanismAdapter {
 /// reverts mechanism-level changes by issuing removals for every rule the
 /// failed execution added beyond the snapshot, then restoring the in-memory view.
 pub struct DaemonRollback {
-    pub actual: Arc<tokio::sync::Mutex<ActualState>>,
+    pub actual: Arc<tokio::sync::Mutex<Arc<ActualState>>>,
     pub executor: Arc<dyn ExecutorAdapter>,
 }
 
@@ -204,9 +208,9 @@ impl Rollback for DaemonRollback {
             }
         }
 
-        // 3. Restore the in-memory view from the snapshot.
+        // 3. Restore the in-memory view from the snapshot (cheap Arc swap).
         let mut actual = self.actual.lock().await;
-        *actual = snapshot.actual.clone();
+        *actual = Arc::clone(&snapshot.actual);
         Ok(())
     }
 }
@@ -264,7 +268,7 @@ mod tests {
 
     #[tokio::test]
     async fn rollback_reverts_added_rules_and_restores_snapshot() {
-        let actual = Arc::new(tokio::sync::Mutex::new(ActualState {
+        let actual = Arc::new(tokio::sync::Mutex::new(Arc::new(ActualState {
             active_rules: vec![
                 ActualRule {
                     id: 1,
@@ -279,7 +283,7 @@ mod tests {
                     flow: None,
                 },
             ],
-        }));
+        })));
         let recorder = Arc::new(RevertRecorder::default());
         let rollback = DaemonRollback {
             executor: recorder.clone(),
@@ -288,8 +292,8 @@ mod tests {
 
         // Snapshot predates rule 2: it was added mid-execution and must be reverted.
         let snapshot = Snapshot::new(
-            DesiredState::default(),
-            actual_state_single(1),
+            Arc::new(DesiredState::default()),
+            Arc::new(actual_state_single(1)),
             PlanMetadata::new(0),
         );
 

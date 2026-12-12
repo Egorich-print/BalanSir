@@ -431,7 +431,9 @@ impl DiscoveryManager {
         if !self.is_enabled() {
             return None;
         }
-        let now = crate::system_stats::now_ms() as i64;
+        // Monotonic: the per-domain trial budget/expiry is interval math and
+        // must survive the Pi's missing RTC (boots at 0) and later NTP steps.
+        let now = balansir_common::time::monotonic_now_ms();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.observe_blocked(domain, now);
         let selected = inner.discover(domain, now);

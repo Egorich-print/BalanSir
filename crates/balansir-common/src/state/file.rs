@@ -42,6 +42,15 @@ impl FileStateStore {
         f.sync_all()?;
         Ok(())
     }
+
+    /// fsync the parent directory so the rename itself survives a power loss.
+    /// Without this the file *contents* are durable but the directory entry
+    /// may not be, and the next boot can see the stale/empty target.
+    fn sync_dir(dir: &Path) -> Result<()> {
+        let f = std::fs::File::open(dir)?;
+        f.sync_all()?;
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -54,6 +63,9 @@ impl StateStore for FileStateStore {
         fs::write(&tmp, data).await?;
         fs::rename(&tmp, &path).await?;
         Self::sync_file(&path)?;
+        // Durably commit the rename (see `sync_dir`): file-only fsync is not
+        // enough for atomic-rename durability on power loss.
+        Self::sync_dir(&self.base_path)?;
 
         debug!("Saved state for key: {}", key);
         Ok(())

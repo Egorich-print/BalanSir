@@ -1,0 +1,16 @@
+[package]
+name = "balansir-platform"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Hardware abstraction layer — decouples BalanSir from specific boards/storage/network"
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+toml = "0.8"

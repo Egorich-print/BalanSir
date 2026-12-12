@@ -89,7 +89,10 @@ async fn main() -> Result<()> {
     backend
         .init()
         .map_err(|e| Error::Misconfiguration(format!("nftables init: {e}")))?;
-    let executor = Box::new(NftablesExecutor::new(backend));
+    let executor = Box::new(
+        NftablesExecutor::new(backend)
+            .with_iprule(Box::new(balansir_executor::iprule::IpRuleCliBackend)),
+    );
 
     // Additional privileged mechanisms. Each is wired independently so a
     // missing optional mechanism degrades gracefully instead of killing the
@@ -126,15 +129,32 @@ async fn main() -> Result<()> {
             .with_mptcp(Box::new(balansir_executor::mptcp::IpTcpBackend)),
     );
 
+    // H6: bound concurrent control connections so a burst of connects cannot
+    // spawn unbounded privileged tasks. The executor normally serves exactly
+    // the daemon (plus an operator CLI), so the cap is small.
+    const MAX_CONTROL_CONNECTIONS: usize = 8;
+    let conn_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONTROL_CONNECTIONS));
+
     loop {
         match listener.accept().await {
             Ok((stream, _addr)) => {
                 // Authenticate the connecting peer (the daemon) before serving.
                 match IpcServerConnection::accept(stream).await {
                     Ok(mut conn) => {
+                        let permit = match std::sync::Arc::clone(&conn_limit).try_acquire_owned() {
+                            Ok(p) => p,
+                            Err(_) => {
+                                warn!(
+                                    "control connection limit reached; rejecting peer UID {}",
+                                    conn.peer_uid()
+                                );
+                                continue;
+                            }
+                        };
                         info!("Daemon connected (peer UID {})", conn.peer_uid());
                         let services = std::sync::Arc::clone(&services);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Err(e) = serve_connection(&mut conn, services.as_ref()).await {
                                 warn!("Executor connection ended: {}", e);
                             }

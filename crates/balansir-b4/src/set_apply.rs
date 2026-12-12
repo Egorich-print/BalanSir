@@ -30,7 +30,7 @@ pub fn tcp_in_scope(set: &B4Set, _pkt: &TcpPacket) -> bool {
 }
 
 /// Apply the TCP plane of a set to a packet. Returns the mutation outcome.
-pub fn apply_tcp(set: &B4Set, pkt: &TcpPacket, is_syn: bool, is_first_seg: bool) -> ApplyOutcome {
+pub fn apply_tcp(set: &B4Set, pkt: &TcpPacket, is_syn: bool) -> ApplyOutcome {
     if !set.wants_tcp() {
         return ApplyOutcome::Pass;
     }
@@ -52,15 +52,9 @@ pub fn apply_tcp(set: &B4Set, pkt: &TcpPacket, is_syn: bool, is_first_seg: bool)
         }
     }
 
-    // Faking plane: pastseq sequence offset on the first data segment.
-    if is_first_seg && set.faking.sni && set.faking.strategy == "pastseq" {
-        let seq = mutated.tcp_seq();
-        let offset = set.faking.seq_offset;
-        if offset > 0 {
-            mutated.set_tcp_seq(seq.wrapping_add(offset));
-            changed = true;
-        }
-    }
+    // NOTE: pastseq faking is handled by the engine's raw injector
+    // (injecting a fake copy BEFORE the real packet), NOT by mutating
+    // the real packet's sequence here. The old approach broke connections.
 
     if changed {
         crate::packet::fix_ipv4_checksum(&mut mutated);
@@ -89,11 +83,35 @@ pub fn fragment_for(set: &B4Set, pkt: &TcpPacket) -> Option<(Vec<u8>, Vec<u8>)> 
     if payload.is_empty() || payload.len() < 2 {
         return None;
     }
-    let split_at = combo_split_point(&plan.combo, payload.len());
+    let candidate = combo_split_point(&plan.combo, payload.len());
+    // IP fragment offsets are 8-byte granular over the datagram's data region;
+    // the second fragment must start on such a boundary (tcp header + split).
+    let split_at = align_split(candidate, pkt.tcp_header_len, payload.len())?;
     if split_at == 0 || split_at >= payload.len() {
         return None;
     }
     fragment_tcp_payload(pkt, split_at)
+}
+
+/// Align a desired split point to the 8-byte boundary IP fragmentation
+/// requires (`(tcp_header_len + split) % 8 == 0`). "First byte" becomes the
+/// smallest representable prefix — still enough to separate the TLS record
+/// header from its body, which is the evasion goal. Returns None when no
+/// valid split exists in range.
+fn align_split(desired: usize, tcp_header_len: usize, max_len: usize) -> Option<usize> {
+    // Largest aligned split ≤ desired.
+    let down = desired.saturating_sub((tcp_header_len + desired) % 8);
+    // Smallest positive aligned split.
+    let min_split = match tcp_header_len % 8 {
+        0 => 8,
+        r => 8 - r,
+    };
+    let s = if down > 0 { down } else { min_split };
+    if s > 0 && s < max_len {
+        Some(s)
+    } else {
+        None
+    }
 }
 
 /// Decide the split point inside the payload for the combo plane.
@@ -155,6 +173,23 @@ pub fn fake_quic_packet_for(set: &B4Set, pkt: &UdpPacket) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn align_split_picks_boundaries() {
+        // thl=20 → aligned splits ≡ 4 (mod 8): {4, 12, 20...}
+        assert_eq!(align_split(1, 20, 100), Some(4));
+        assert_eq!(align_split(10, 20, 100), Some(4));
+        assert_eq!(align_split(13, 20, 100), Some(12));
+        // thl=24 (SYN-shaped headers) → splits ≡ 0 (mod 8): {8, 16...}
+        assert_eq!(align_split(1, 24, 100), Some(8));
+        assert_eq!(align_split(9, 24, 100), Some(8));
+        assert_eq!(align_split(17, 24, 100), Some(16));
+        // Out of range → None.
+        assert_eq!(align_split(1, 20, 3), None);
+        // Desired beyond-range values round down to the nearest boundary
+        // inside range: 99 with thl=20 → largest aligned split < 100 is 92.
+        assert_eq!(align_split(99, 20, 100), Some(92));
+    }
+
     fn sample_set() -> B4Set {
         let mut set = crate::set::B4Set {
             enabled: true,
@@ -178,27 +213,11 @@ mod tests {
         let set = sample_set();
         let raw = crate::packet::tests_synth_syn();
         let pkt = TcpPacket::parse(&raw).unwrap();
-        let outcome = apply_tcp(&set, &pkt, true, false);
+        let outcome = apply_tcp(&set, &pkt, true);
         match outcome {
             ApplyOutcome::Mutated(bytes) => {
                 let re = TcpPacket::parse(&bytes).unwrap();
                 assert_eq!(re.raw[8], 7);
-            }
-            _ => panic!("expected mutation"),
-        }
-    }
-
-    #[test]
-    fn apply_tcp_pastseq_changes_seq() {
-        let set = sample_set();
-        let raw = crate::packet::tests_synth_syn();
-        let pkt = TcpPacket::parse(&raw).unwrap();
-        let orig = pkt.tcp_seq();
-        let outcome = apply_tcp(&set, &pkt, false, true);
-        match outcome {
-            ApplyOutcome::Mutated(bytes) => {
-                let re = TcpPacket::parse(&bytes).unwrap();
-                assert_eq!(re.tcp_seq(), orig.wrapping_add(10000));
             }
             _ => panic!("expected mutation"),
         }
@@ -211,9 +230,14 @@ mod tests {
         let raw = crate::packet::tests_synth_syn();
         let mut pkt = TcpPacket::parse(&raw).unwrap();
         pkt.raw.extend_from_slice(&[0x16u8; 100]);
+        // Declare the new length in the IP header (the parser bounds the
+        // packet domain by it — a wire packet always carries consistent
+        // lengths; trailing undeclared bytes are treated as padding).
+        let total = pkt.raw.len() as u16;
+        pkt.raw[2..4].copy_from_slice(&total.to_be_bytes());
         // Re-parse with payload.
         let pkt = TcpPacket::parse(&pkt.raw).unwrap();
-        assert!(pkt.tcp_payload().len() >= 100);
+        assert_eq!(pkt.tcp_payload().len(), 100);
         let fragments = fragment_for(&set, &pkt);
         assert!(fragments.is_some());
         let (f1, f2) = fragments.unwrap();

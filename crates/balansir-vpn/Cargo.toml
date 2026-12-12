@@ -10,6 +10,7 @@ name = "balansir_vpn"
 
 [dependencies]
 balansir-health = { path = "../balansir-health" }
+balansir-platform = { path = "../balansir-platform" }
 serde = { workspace = true }
 tracing = { workspace = true }
 

@@ -1,6 +1,7 @@
 pub mod executor;
 pub mod gateway;
 pub mod interface;
+pub mod iprule;
 pub mod mptcp;
 pub mod nftables;
 pub mod path_mtu;

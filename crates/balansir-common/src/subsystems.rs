@@ -214,6 +214,29 @@ pub struct VpnSnapshot {
     pub last_error: Option<String>,
     /// Unix epoch millis of the last pool refresh.
     pub updated_ms: i64,
+    /// Per-profile probe diagnostics (M9 G2): explicit L1/L2 health level,
+    /// verdict and reason for the LAST probe — the operator sees WHY a
+    /// profile is healthy/unhealthy, not just that it is.
+    #[serde(default)]
+    pub probe_details: Vec<VpnProbeDetail>,
+}
+
+/// One profile's last probe observation, operator-facing (no credentials).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VpnProbeDetail {
+    pub profile_id: String,
+    /// Probe plane of the verdict: "L1" (reachability), "L2" (handshake),
+    /// "ok" (protocol exchange succeeded).
+    pub level: String,
+    /// Stable verdict label: unreachable / tcp_reachable / handshake_timeout /
+    /// handshake_failed / server_closed / protocol_mismatch / healthy.
+    pub verdict: String,
+    /// Human-readable reason line.
+    pub reason: String,
+    /// Unix epoch millis of the observation.
+    pub at_ms: i64,
+    /// Consecutive bad observations (escalation counter).
+    pub consecutive_bad: u32,
 }
 
 /// Lightweight system resource view (read from `/proc`, no extra collectors).

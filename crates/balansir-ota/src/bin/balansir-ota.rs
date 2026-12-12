@@ -45,6 +45,18 @@ fn cmd_status() -> Result<(), String> {
 
 fn cmd_boot_confirm() -> Result<(), String> {
     let mut meta = load_metadata()?;
+    // M9 crash-consistency: if metadata targets a candidate that is NOT what
+    // actually booted (power cut between the metadata write and the cmdline
+    // switch), clear the stale intent BEFORE confirming anything.
+    if let Some(booted) = balansir_ota::daemon::detect_booted_slot() {
+        match meta.reconcile_with_booted(booted) {
+            Ok(true) => println!(
+                "Stale pending state cleared: device booted slot {booted}, not the recorded candidate"
+            ),
+            Ok(false) => {}
+            Err(e) => return Err(format!("reconcile: {e}")),
+        }
+    }
     // Only meaningful when an update is pending/trying: confirm the slot that
     // actually booted. When state is Confirmed this is a no-op (idempotent).
     let boot = BootPartition::new(boot_mount());
@@ -55,7 +67,6 @@ fn cmd_boot_confirm() -> Result<(), String> {
         meta.active_slot = booted;
         meta.active_version = version;
         meta.state = balansir_ota::slot::BootState::Confirmed;
-        meta.tries_remaining = 3;
         meta.save().map_err(|e| format!("save: {e}"))?;
         println!("Boot confirmed for slot {}", meta.active_slot());
     } else {
@@ -85,31 +96,42 @@ fn cmd_rollback() -> Result<(), String> {
 }
 
 fn boot_mount() -> String {
-    std::env::var("BALANSIR_BOOT_MOUNT").unwrap_or_else(|_| "/boot".to_string())
+    std::env::var("BALANSIR_BOOT_MOUNT").unwrap_or_else(|_| {
+        balansir_platform::PlatformDescriptor::detect()
+            .storage
+            .with_env_overrides()
+            .boot_mount
+            .display()
+            .to_string()
+    })
 }
 
 async fn cmd_update(image_path: &str, config: &OtaConfig) -> Result<(), String> {
-    let image = std::fs::read(image_path).map_err(|e| format!("read image: {e}"))?;
     let mut meta = load_metadata()?;
     // The target slot is the one NOT currently active (mission §13: install to
-    // the free slot, never the running one).
-    let inactive = meta.active_slot().other();
-    println!("Installing to slot {inactive} ({} bytes)...", image.len());
+    // the free slot, never the running one). Derive it from the RUNNING slot
+    // (/proc/cmdline) when available, not just metadata: a drifted metadata
+    // file would otherwise point at the live rootfs (install() also refuses).
+    let inactive = balansir_ota::daemon::detect_booted_slot()
+        .unwrap_or_else(|| meta.active_slot())
+        .other();
+    println!("Installing {image_path} to slot {inactive}...");
     let daemon = OtaDaemon::new(config.clone()).map_err(|e| format!("init OTA daemon: {e}"))?;
     daemon
-        .install(image, inactive)
+        .install(std::path::Path::new(image_path), inactive)
         .await
         .map_err(|e| format!("install failed: {e}"))?;
-    // Mark the slot for boot on the next reboot: switch the boot cmdline and
-    // record the Pending state so `boot-confirm`/`rollback` have a real
-    // decision to make.
+    // M9 crash-consistency ordering: record the PENDING intent FIRST, then
+    // switch the boot cmdline. A power cut in between leaves metadata
+    // targeting a candidate that never booted — `boot-confirm` reconciles
+    // that case against /proc/cmdline. The reverse order (cmdline first)
+    // would boot an unrecorded candidate with no rollback intent at all.
+    meta.next_slot = inactive;
+    meta.state = balansir_ota::slot::BootState::Pending;
+    meta.save().map_err(|e| format!("save metadata: {e}"))?;
     let boot = daemon.boot_partition();
     boot.switch_to_slot(inactive)
         .map_err(|e| format!("switch boot slot: {e}"))?;
-    meta.next_slot = inactive;
-    meta.state = balansir_ota::slot::BootState::Pending;
-    meta.tries_remaining = 3;
-    meta.save().map_err(|e| format!("save metadata: {e}"))?;
     println!("Image installed to slot {inactive}");
     println!("Boot switched to slot {inactive}; reboot required to activate");
     println!("After boot, run `balansir-ota boot-confirm` to confirm the slot");

@@ -5,6 +5,7 @@ pub mod b4_manager;
 pub mod capability;
 #[cfg(feature = "dns")]
 pub mod dns;
+pub mod dns_log;
 pub mod dns_plane;
 pub mod driver;
 pub mod interface_probe;
@@ -20,6 +21,7 @@ pub mod startup;
 pub mod subsystems;
 pub mod system_stats;
 pub mod upnp;
+pub mod vpn_health;
 pub mod vpn_manager;
 pub mod wan_identity;
 pub mod wifi_manager;
@@ -27,3 +29,5 @@ pub mod wifi_manager;
 pub mod xray;
 #[cfg(feature = "xray")]
 pub mod xray_manager;
+#[cfg(feature = "xray")]
+pub mod xray_multi;

@@ -1,13 +1,15 @@
 use axum::{
     extract::{Request, State},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
     Router,
 };
 use balansir_common::subsystems::{SharedSubsystemSnapshot, SubsystemControl, SubsystemEvent};
 use serde::Serialize;
 use std::sync::{Arc, OnceLock};
+
+use dns_dashboard as dns_dash;
 use std::time::Instant;
 use tokio::net::TcpListener;
 
@@ -19,10 +21,16 @@ pub fn uptime_seconds() -> u64 {
 
 pub mod auth;
 pub mod control;
+pub mod dns_dashboard;
 pub mod handlers;
+pub mod openapi;
 pub mod operational;
+pub mod response;
 pub mod subsystems;
 pub mod webui;
+
+#[cfg(test)]
+mod envelope_integration;
 
 /// API state
 pub struct ApiState {
@@ -35,6 +43,8 @@ pub struct ApiState {
     pub subsystem_snapshot: Option<SharedSubsystemSnapshot>,
     /// Subsystem event stream for SSE.
     pub subsystem_events: Option<tokio::sync::broadcast::Sender<SubsystemEvent>>,
+    /// M11: shared DNS query log for the dashboard.
+    pub dns_query_log: Option<Arc<balansir_common::dns_log::DnsQueryLog>>,
 }
 
 impl ApiState {
@@ -46,6 +56,7 @@ impl ApiState {
             subsystems: None,
             subsystem_snapshot: None,
             subsystem_events: None,
+            dns_query_log: None,
         }
     }
 
@@ -59,6 +70,12 @@ impl ApiState {
         self.subsystems = Some(control);
         self.subsystem_snapshot = Some(snapshot);
         self.subsystem_events = Some(events);
+        self
+    }
+
+    /// M11: attach the DNS query log for the dashboard.
+    pub fn with_dns_query_log(mut self, log: Arc<balansir_common::dns_log::DnsQueryLog>) -> Self {
+        self.dns_query_log = Some(log);
         self
     }
 
@@ -111,16 +128,117 @@ pub struct DriftItemInfo {
     pub details: String,
 }
 
-/// Create API router
+/// Create API router — mounts both legacy flat routes and new `/api/v1/*` envelope routes.
+/// Legacy routes stay at root for backward compat; v1 routes always return `ApiResponse` envelope.
 pub fn create_router(state: Arc<ApiState>) -> Router {
+    // v1 envelope router (always envelope, platform-aware). New `*_envelope`
+    // handlers are added here as we migrate; until then POST/PUT/DELETE
+    // endpoints stay on the legacy flat path with `Accept: application/json`
+    // and a request_id-aware `X-Request-Id` header for log correlation.
+    let v1 = Router::new()
+        // Health & Status (envelope)
+        .route("/health", get(handlers::health_envelope))
+        .route("/ready", get(handlers::ready_envelope))
+        .route("/live", get(handlers::live_envelope))
+        .route("/version", get(handlers::version_envelope))
+        .route("/build-info", get(handlers::build_info_envelope))
+        .route("/platform", get(handlers::platform))
+        // Subsystem snapshot (envelope)
+        .route("/subsystems", get(subsystems::get_snapshot_envelope))
+        .route("/system", get(subsystems::get_system_envelope))
+        .route("/interfaces", get(subsystems::get_interfaces_envelope))
+        // Policy / control (envelope)
+        .route("/desired", get(handlers::get_desired_envelope))
+        .route("/desired", post(handlers::set_desired_envelope))
+        .route("/reload", post(handlers::set_desired_envelope))
+        .route("/reconcile", post(handlers::trigger_reconcile_envelope))
+        .route("/drift", get(handlers::get_drift_envelope))
+        .route("/actual", get(handlers::get_actual_envelope))
+        .route("/state", get(handlers::get_state_envelope))
+        .route("/drivers", get(handlers::list_drivers_envelope))
+        .route("/dns/dashboard", get(dns_dash::dns_dashboard_envelope))
+        // Subsystem control (envelope)
+        .route("/b4/pause", post(subsystems::set_b4_paused_envelope))
+        .route("/dpi/pause", post(subsystems::set_dpi_paused_envelope))
+        .route(
+            "/b4/discovery/notify",
+            post(subsystems::notify_b4_discovery_envelope),
+        )
+        .route("/xray/pause", post(subsystems::set_xray_paused_envelope))
+        .route("/xray/select", post(subsystems::select_xray_envelope))
+        .route("/xray/rotate", post(subsystems::rotate_xray_envelope))
+        .route("/vpn/pause", post(subsystems::set_vpn_paused_envelope))
+        .route("/vpn/refresh", post(subsystems::refresh_vpn_pool_envelope))
+        .route("/vpn/rotate", post(subsystems::rotate_vpn_pool_envelope))
+        .route("/vpn/pin", post(subsystems::pin_vpn_pool_envelope))
+        .route("/qos", post(subsystems::set_qos_envelope))
+        .route("/qos/:interface", delete(subsystems::remove_qos_envelope))
+        .route(
+            "/interfaces/:interface/mac",
+            post(subsystems::set_mac_envelope),
+        )
+        .route(
+            "/interfaces/:interface/mac/restore",
+            post(subsystems::restore_mac_envelope),
+        )
+        .route("/tailscale/up", post(subsystems::tailscale_up_envelope))
+        .route("/tailscale/down", post(subsystems::tailscale_down_envelope))
+        .route(
+            "/tailscale/reconnect",
+            post(subsystems::tailscale_reconnect_envelope),
+        )
+        .route(
+            "/tailscale/routes",
+            post(subsystems::tailscale_set_routes_envelope),
+        )
+        .route("/wifi/scan", post(subsystems::wifi_scan_envelope))
+        .route("/wifi/connect", post(subsystems::wifi_connect_envelope))
+        .route(
+            "/wifi/disconnect",
+            post(subsystems::wifi_disconnect_envelope),
+        )
+        .route(
+            "/mptcp/enabled",
+            post(subsystems::set_mptcp_enabled_envelope),
+        )
+        .route(
+            "/mptcp/endpoints",
+            post(subsystems::set_mptcp_endpoints_envelope),
+        )
+        // Operational control (envelope)
+        .route(
+            "/ota/boot-confirm",
+            post(operational::ota_boot_confirm_envelope),
+        )
+        .route("/ota/rollback", post(operational::ota_rollback_envelope))
+        .route(
+            "/vpn/profiles/add",
+            post(operational::vpn_add_profile_envelope),
+        )
+        .route(
+            "/vpn/profiles/:id",
+            delete(operational::vpn_remove_profile_envelope),
+        )
+        .route("/b4/explain", post(operational::b4_explain_envelope))
+        .route("/dns/blocklist/reload", post(dns_dash::dns_reload_envelope))
+        .route(
+            "/dns/blocklist/append",
+            post(dns_dash::dns_blocklist_append_envelope),
+        )
+        // Meta
+        .route("/openapi.json", get(openapi::openapi_json))
+        .with_state(state.clone());
+
     Router::new()
         .route("/", get(webui::root))
-        // Health & Status
+        // Health & Status (legacy flat)
         .route("/health", get(handlers::health))
         .route("/ready", get(handlers::ready))
         .route("/live", get(handlers::live))
         .route("/version", get(handlers::version))
         .route("/build-info", get(handlers::build_info))
+        // OpenAPI (both roots for discoverability)
+        .route("/openapi.json", get(openapi::openapi_json))
         // Metrics
         .route("/metrics", get(handlers::metrics))
         // State
@@ -195,10 +313,24 @@ pub fn create_router(state: Arc<ApiState>) -> Router {
         .route("/vpn/profiles/add", post(operational::vpn_add_profile))
         .route("/vpn/profiles/:id", delete(operational::vpn_remove_profile))
         .route("/b4/explain", post(operational::b4_explain))
+        .route("/dns/dashboard", get(dns_dash::dns_dashboard))
+        .route("/dns/blocklist/reload", post(dns_dash::dns_reload))
+        .route(
+            "/dns/blocklist/append",
+            post(dns_dash::dns_blocklist_append),
+        )
+        // Versioned envelope namespace
+        .nest("/api/v1", v1)
         .with_state(state.clone())
-        // Token auth is opt-in: only enforced when BALANSIR_API_TOKEN is set,
-        // so it does not break health probes or local unauthenticated installs.
-        .layer(middleware::from_fn_with_state(state, auth_middleware))
+        // Layer order matters: the last added layer is outermost and runs
+        // first. `request_id_middleware` must therefore be added last so it
+        // generates/echoes the `RequestId` before `auth_middleware` runs —
+        // the auth rejection envelope embeds `meta.request_id`.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        .layer(middleware::from_fn(request_id_middleware))
         // Serve the built WebUI (Svelte SPA) when available; otherwise 404.
         .fallback(webui::fallback)
 }
@@ -206,7 +338,16 @@ pub fn create_router(state: Arc<ApiState>) -> Router {
 /// Start API server. `bind` is a `host:port` string (default loopback).
 /// The management API is never exposed on all interfaces out of the box —
 /// callers must explicitly opt into a non-loopback bind.
-pub async fn start_server(state: Arc<ApiState>, bind: &str) -> Result<(), String> {
+///
+/// `shutdown` is awaited to drain in-flight requests before the server
+/// returns. Pass `tokio::sync::oneshot::channel().1` to disable, or wire to
+/// `tokio::signal::ctrl_c()` / a supervisor's cancel signal for graceful
+/// exit (P7.2). Without this, SIGTERM drops in-flight requests.
+pub async fn start_server(
+    state: Arc<ApiState>,
+    bind: &str,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<(), String> {
     let app = create_router(state);
 
     let listener = TcpListener::bind(bind)
@@ -216,18 +357,69 @@ pub async fn start_server(state: Arc<ApiState>, bind: &str) -> Result<(), String
     tracing::info!("API server listening on {bind}");
 
     axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
         .await
-        .map_err(|e| format!("Server error: {}", e))
+        .map_err(|e| format!("Server error: {e}"))
 }
 
+/// Start API server without graceful shutdown (legacy callers). Equivalent
+/// to passing a future that never completes.
+pub async fn start_server_blocking(state: Arc<ApiState>, bind: &str) -> Result<(), String> {
+    start_server(state, bind, std::future::pending::<()>()).await
+}
+
+/// Attach a per-request id (reuse client-provided or generate). Always sets
+/// `X-Request-Id` on the response so the WebUI can correlate logs.
+async fn request_id_middleware(mut request: Request, next: Next) -> Response {
+    let req_id = request
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    request.extensions_mut().insert(RequestId(req_id.clone()));
+    let mut response = next.run(request).await;
+    if let Ok(val) = req_id.parse() {
+        response.headers_mut().insert("x-request-id", val);
+    }
+    response
+}
+
+#[derive(Debug, Clone)]
+pub struct RequestId(pub String);
+
 /// Reject requests without a valid bearer token when auth is enabled.
+/// Returns envelope-shaped 401 for `/api/v1/*` so clients can parse `error.code`.
+/// Reads the `RequestId` (set by the inner request_id_middleware) to include
+/// in the rejection envelope — so even 401s are traceable.
 async fn auth_middleware(
     State(state): State<Arc<ApiState>>,
     request: Request,
     next: Next,
 ) -> Response {
-    if let Err(response) = auth::verify_header(request.headers(), &state.api_token) {
-        return *response;
+    if auth::verify_request(&request, &state.api_token).is_err() {
+        let req_id = request.extensions().get::<RequestId>().map(|r| r.0.clone());
+        let is_v1 = request.uri().path().starts_with("/api/v1");
+        let mut resp = if is_v1 {
+            auth::unauthorized_envelope(req_id.clone())
+        } else {
+            // legacy flat shape for backward compat
+            let r: Response = (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({ "error": "unauthorized" })),
+            )
+                .into_response();
+            r
+        };
+        // Belt-and-suspenders: also stamp the response header so 401s are
+        // logged alongside the request id (the inner middleware already
+        // does this for next.run() responses; we re-stamp for direct returns).
+        if let Some(rid) = req_id {
+            if let Ok(val) = rid.parse() {
+                resp.headers_mut().insert("x-request-id", val);
+            }
+        }
+        return resp;
     }
     next.run(request).await
 }

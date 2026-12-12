@@ -1,4 +1,5 @@
 pub mod diff;
+pub mod dns_log;
 pub mod error;
 pub mod gateway;
 pub mod ipc;
@@ -10,6 +11,7 @@ pub mod qos;
 pub mod snapshot;
 pub mod state;
 pub mod subsystems;
+pub mod time;
 pub mod types;
 pub mod version;
 

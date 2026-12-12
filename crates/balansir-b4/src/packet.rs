@@ -40,20 +40,26 @@ impl TcpPacket {
         if ip_total_len < ip_header_len || raw.len() < ip_total_len {
             return None;
         }
+        // M9 padding hazard: bound the packet domain by the IP total-length
+        // field. NFQUEUE payloads can carry trailing bytes (link-layer
+        // padding); leaving them in would extend the TCP checksum and payload
+        // domain past what the wire declares.
+        let mut bounded = raw.to_vec();
+        bounded.truncate(ip_total_len);
         let tcp_offset = ip_header_len;
-        if raw.len() < tcp_offset + 20 {
+        if bounded.len() < tcp_offset + 20 {
             return None;
         }
         // TCP data offset (in 32-bit words) is the high nibble of byte 12.
         let tcp_doff_field = tcp_offset + 12;
-        let tcp_header_len = ((raw[tcp_doff_field] >> 4) as usize) * 4;
-        if tcp_header_len < 20 || raw.len() < tcp_offset + tcp_header_len {
+        let tcp_header_len = ((bounded[tcp_doff_field] >> 4) as usize) * 4;
+        if tcp_header_len < 20 || bounded.len() < tcp_offset + tcp_header_len {
             return None;
         }
         // IPv4 header checksum is bytes 10..12; TCP checksum is bytes 16..18
         // of the TCP header.
         Some(Self {
-            raw: raw.to_vec(),
+            raw: bounded,
             ip_header_len,
             ip_total_len,
             tcp_offset,
@@ -130,8 +136,10 @@ pub mod tcp_opt {
     /// The TCP SACK-permitted option kind.
     pub const SACK_PERMITTED: u8 = 4;
 
-    /// Set the TCP MSS option value in place. Returns new packet if the MSS
-    /// option was found and updated (best-effort: if absent, unchanged).
+    /// Set the TCP MSS option value in place. Returns whether the packet
+    /// CHANGED (best-effort: if absent, unchanged). Rewriting the value it
+    /// already carries is not a change — reporting it as one made the engine
+    /// re-send (and re-checksum) packets for nothing.
     pub fn set_mss(pkt: &mut TcpPacket, mss: u16) -> bool {
         let start = pkt.tcp_offset + 20;
         let end = pkt.tcp_offset + pkt.tcp_header_len;
@@ -150,6 +158,10 @@ pub mod tcp_opt {
                 break;
             }
             if kind == MSS && len >= 4 {
+                let cur = u16::from_be_bytes([pkt.raw[i + 2], pkt.raw[i + 3]]);
+                if cur == mss {
+                    return false;
+                }
                 pkt.raw[i + 2..i + 4].copy_from_slice(&mss.to_be_bytes());
                 return true;
             }
@@ -213,11 +225,10 @@ pub mod tcp_opt {
         out[tcp_start + 12] = (dof << 4) | (out[tcp_start + 12] & 0x0f);
         // Update IP total length.
         let new_total = out.len();
-        let old_ip_len = u16::from_be_bytes([out[2], out[3]]) as usize;
-        let _ = old_ip_len;
         out[2..4].copy_from_slice(&(new_total as u16).to_be_bytes());
         pkt.raw = out;
         pkt.tcp_header_len = new_tcp_header_len;
+        pkt.ip_total_len = new_total;
         true
     }
 }
@@ -349,11 +360,18 @@ pub fn build_fake_quic_packet(
         if payload_len > 5 {
             pkt[p + 5] = 0x00; // first byte of DCID length = 0
             for b in &mut pkt[p + 6..] {
-                *b = fastrand_byte();
+                *b = (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos()
+                    >> 3) as u8;
             }
         }
     }
-    // Zero the IP header checksum then fix both.
+    // The packet is UDP, so a `TcpPacket` cannot be parsed from it — build the
+    // minimal view `fix_ipv4_checksum` needs, then copy the result into the
+    // packet we actually return (recomputing into a discarded value would ship
+    // a zeroed IP checksum).
     let mut tmp = TcpPacket {
         raw: pkt.clone(),
         ip_header_len: 20,
@@ -364,20 +382,10 @@ pub fn build_fake_quic_packet(
         checksum_offsets: (10, u + 6),
     };
     fix_ipv4_checksum(&mut tmp);
+    pkt[10..12].copy_from_slice(&tmp.raw[10..12]);
     // Fix UDP checksum via a manual pseudo-header sum.
     fix_udp_checksum(&mut pkt, src, dst, u, udp_len);
     pkt
-}
-
-/// Fast pseudo-random byte. Determinism is not needed; we just need cheap,
-/// varied bytes for the fake payload.
-fn fastrand_byte() -> u8 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    ((nanos >> 3) as u8) ^ ((nanos >> 11) as u8)
 }
 
 /// Compute the UDP checksum (with IPv4 pseudo-header).
@@ -415,73 +423,104 @@ pub fn fix_udp_checksum(
     pkt[udp_offset + 6..udp_offset + 8].copy_from_slice(&csum.to_be_bytes());
 }
 
-/// Split a TCP packet's payload into two IP fragments (mission §6
-/// fragmentation plane). Returns the two raw IP packets (fragments), each with
-/// the correct IP fragment offset and checksums. `split_at` is the byte offset
-/// inside the TCP payload where the second fragment begins.
+/// Split a TCP packet's payload into two IPv4 fragments (mission §6
+/// fragmentation plane). Returns the two raw IP packets, each wire-correct:
+///
+/// * fragment offset is in 8-byte units of the ORIGINAL datagram's data region
+///   (everything after the IP header), so `split_at` is aligned to keep both
+///   offsets representable;
+/// * frag1 carries MF (more fragments) with DF cleared; frag2 carries the
+///   final offset with MF clear;
+/// * TCP bytes are NOT touched: the receiver reassembles the original segment
+///   and verifies the ORIGINAL TCP checksum against it. Recomputing a TCP
+///   checksum over a truncated body would corrupt reassembly.
 pub fn fragment_tcp_payload(pkt: &TcpPacket, split_at: usize) -> Option<(Vec<u8>, Vec<u8>)> {
     let payload = pkt.tcp_payload();
     if split_at == 0 || split_at >= payload.len() {
         return None;
     }
-    let total = pkt.len();
-    let tcp_header = pkt.tcp_offset + pkt.tcp_header_len;
-    let mut frag1 = pkt.raw[..tcp_header + split_at].to_vec();
-    let mut frag2 = Vec::new();
+    // Offsets are 8-byte granular over the data region (IP header excluded).
+    // The second fragment's data starts at tcp_header_len + split_at within
+    // that region; it must land on an 8-byte boundary.
+    if !(pkt.tcp_header_len + split_at).is_multiple_of(8) {
+        return None;
+    }
 
-    // Fragment 1: IP total length = header + tcp header + first part.
+    let ihl = pkt.ip_header_len;
+    let id = u16::from_be_bytes([pkt.raw[4], pkt.raw[5]]);
+    let ttl = pkt.raw[8];
+    let tos = pkt.raw[1];
+
+    let head_len = ihl + pkt.tcp_header_len + split_at;
+    let mut frag1 = pkt.raw[..head_len].to_vec();
+    let tail_start = ihl + pkt.tcp_header_len + split_at;
+    let mut frag2 = Vec::with_capacity(ihl + pkt.raw.len() - tail_start);
+    frag2.extend_from_slice(&pkt.raw[..ihl]);
+    frag2.extend_from_slice(&pkt.raw[tail_start..]);
+
+    // Frag1: offset 0, MF=1, DF cleared.
     let f1_len = frag1.len() as u16;
     frag1[2..4].copy_from_slice(&f1_len.to_be_bytes());
-    // Fragment offset 0, more-fragments flag (0x2000).
-    frag1[6] = 0x40; // DF=0 (don't fragment bit clear), MBZ
-    frag1[7] = 0x00;
+    frag1[6] = 0x20; // MF set, DF clear, reserved clear
+    frag1[7] = 0x00; // offset 0
 
-    // Fragment 2: full IP header + remainder. Offset = (tcp_header)/8.
-    let offset = (tcp_header / 8) as u16;
-    frag2.extend_from_slice(&pkt.raw[..pkt.ip_header_len]);
-    let f2_len = (pkt.ip_header_len + (total - tcp_header - split_at)) as u16;
+    // Frag2: offset = (tcp_header_len + split_at)/8, MF=0 (final fragment).
+    let unit_offset = ((pkt.tcp_header_len + split_at) / 8) as u16;
+    let f2_len = frag2.len() as u16;
     frag2[2..4].copy_from_slice(&f2_len.to_be_bytes());
-    frag2[6] = 0x40;
-    frag2[7] = ((offset >> 8) & 0xff) as u8;
-    let _ = offset;
-    frag2.extend_from_slice(&pkt.raw[tcp_header + split_at..]);
+    frag2[6] = ((unit_offset >> 8) & 0x1f) as u8; // high 5 bits of the 13-bit offset
+    frag2[7] = (unit_offset & 0xff) as u8;
 
-    // Recompute checksums on both.
-    let mut f1 = TcpPacket {
-        raw: frag1.clone(),
-        ip_header_len: pkt.ip_header_len,
-        ip_total_len: frag1.len(),
-        tcp_offset: pkt.tcp_offset,
-        tcp_header_len: pkt.tcp_header_len,
-        tcp_doff_field: 0,
-        checksum_offsets: (10, pkt.tcp_offset + 16),
-    };
-    fix_ipv4_checksum(&mut f1);
-    fix_tcp_checksum(&mut f1);
-    frag1 = f1.raw;
+    // Shared header fields stay identical (same datagram identity).
+    for f in [&mut frag1, &mut frag2] {
+        f[1] = tos;
+        f[4..6].copy_from_slice(&id.to_be_bytes());
+        f[8] = ttl;
+    }
 
-    // Fragment 2 is a pure IP fragment (no full TCP header), so only fix the
-    // IP checksum.
-    let mut f2 = TcpPacket {
-        raw: frag2.clone(),
-        ip_header_len: pkt.ip_header_len,
-        ip_total_len: frag2.len(),
-        tcp_offset: 0,
-        tcp_header_len: 0,
-        tcp_doff_field: 0,
-        checksum_offsets: (10, 0),
-    };
-    fix_ipv4_checksum(&mut f2);
-    frag2 = f2.raw;
-
+    // Only the IP header checksum changes on each fragment; the TCP checksum
+    // belongs to the REASSEMBLED datagram and must remain the original.
+    fix_ip_header_checksum_only(&mut frag1);
+    fix_ip_header_checksum_only(&mut frag2);
     Some((frag1, frag2))
 }
 
+/// Recompute ONLY the IPv4 header checksum of a buffer that may not parse as
+/// a complete TCP packet (e.g. a non-first IP fragment). Bounded by IHL.
+fn fix_ip_header_checksum_only(buf: &mut [u8]) {
+    if buf.len() < 20 {
+        return;
+    }
+    let ihl = ((buf[0] & 0x0f) as usize) * 4;
+    if ihl < 20 || buf.len() < ihl {
+        return;
+    }
+    buf[10..12].copy_from_slice(&[0, 0]);
+    let mut sum: u32 = 0;
+    for i in (0..ihl).step_by(2) {
+        sum += ((buf[i] as u32) << 8) | buf[i + 1] as u32;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let csum = !(sum as u16);
+    buf[10..12].copy_from_slice(&csum.to_be_bytes());
+}
+
 /// Recompute and write the TCP checksum (with pseudo-header).
+///
+/// M9 invariant: the checksum FIELD must be excluded from the sum (zeroed
+/// first), exactly like `fix_ipv4_checksum` skips its own checksum bytes.
+/// Folding the packet's STALE field into the sum corrupts every wire-valid
+/// packet: its old field folds to 0xFFFF, so the complement written back is
+/// 0x0000 — a dead checksum that servers silently drop. That was the root
+/// cause of "any MSS below 1460 breaks connections".
 pub fn fix_tcp_checksum(pkt: &mut TcpPacket) {
-    let ip = &pkt.raw;
-    let src: [u8; 4] = [ip[12], ip[13], ip[14], ip[15]];
-    let dst: [u8; 4] = [ip[16], ip[17], ip[18], ip[19]];
+    let src: [u8; 4] = [pkt.raw[12], pkt.raw[13], pkt.raw[14], pkt.raw[15]];
+    let dst: [u8; 4] = [pkt.raw[16], pkt.raw[17], pkt.raw[18], pkt.raw[19]];
+    let cs_pos = pkt.tcp_offset + 16;
+    // Zero the field BEFORE summing (the fix for the M9 corruption bug).
+    pkt.raw[cs_pos..cs_pos + 2].copy_from_slice(&[0, 0]);
     let tcp_len = pkt.len() - pkt.tcp_offset;
     let mut sum: u32 = 0;
     // pseudo-header
@@ -508,12 +547,9 @@ pub fn fix_tcp_checksum(pkt: &mut TcpPacket) {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     let csum = !(sum as u16);
-    let (cs_lo, cs_hi) = pkt.checksum_offsets;
-    // offsets are (ip_checksum_pos, tcp_checksum_pos)
-    pkt.raw[cs_hi..cs_hi + 2].copy_from_slice(&csum.to_be_bytes());
+    pkt.raw[cs_pos..cs_pos + 2].copy_from_slice(&csum.to_be_bytes());
     // after touching the TCP header the IPv4 checksum is also invalid
     fix_ipv4_checksum(pkt);
-    let _ = (cs_lo,);
 }
 
 /// Test-only helper: a plain SYN with an MSS option. Lives outside `cfg(test)`
@@ -696,6 +732,15 @@ mod tests {
     }
 
     #[test]
+    fn fake_quic_packet_has_valid_ip_checksum() {
+        let pkt = build_fake_quic_packet([192, 168, 4, 2], [93, 184, 216, 34], 51234, 443, 32);
+        assert!(
+            crate::wire::verify_ipv4_checksum(&pkt),
+            "fake QUIC decoy must carry a valid IP header checksum"
+        );
+    }
+
+    #[test]
     fn sets_mss_in_place() {
         let raw = synth_syn_with_mss(1460, true);
         let mut pkt = TcpPacket::parse(&raw).unwrap();
@@ -760,5 +805,340 @@ mod tests {
         pkt[0] = 0x45;
         pkt[9] = 17; // UDP
         assert!(TcpPacket::parse(&pkt).is_none());
+    }
+}
+
+/// M11: SNI-offset-aware TCP segmentation + fake packet builders.
+///
+/// These implement the b4-main DPI bypass strategies that require knowledge
+/// of WHERE the SNI lives inside a TLS ClientHello payload, enabling precise
+/// split points that break DPI reassembly without corrupting real traffic.
+pub mod bypass {
+    use super::TcpPacket;
+
+    /// Locate byte offsets of the SNI extension inside a TLS ClientHello.
+    /// Returns `(sni_start, sni_end)` relative to `payload`, or None if
+    /// no parseable ClientHello with server_name extension is found.
+    pub fn locate_sni_offsets(payload: &[u8]) -> Option<(usize, usize)> {
+        // Reuse the proven extract_tls_sni parser to validate the ClientHello,
+        // then locate the domain bytes in the raw payload.
+        let domain = super::extract_tls_sni(payload);
+        if domain.is_none() {
+            #[cfg(test)]
+            eprintln!(
+                "DBG: extract_tls_sni returned None for {} bytes",
+                payload.len()
+            );
+        }
+        let domain = domain?;
+        let db = domain.as_bytes();
+        #[cfg(test)]
+        eprintln!("DBG: searching {} bytes for {:?}", payload.len(), db);
+
+        // Search for the hostname starting after the record header (offset 5).
+        if let Some(pos) = payload.windows(db.len()).position(|w| w == db) {
+            return Some((pos, pos + db.len()));
+        }
+        None
+    }
+
+    /// Build N TCP segments from one packet by splitting at given offsets.
+    /// Each segment carries correct seq, IP ID increment, and checksums.
+    /// PSH flag is cleared on all but the last segment.
+    /// Returns raw wire bytes for each segment (inject in order).
+    pub fn build_tcp_segments(pkt: &TcpPacket, split_points: &[usize]) -> Vec<Vec<u8>> {
+        let payload = pkt.tcp_payload();
+        let tcp_hdr = &pkt.raw[pkt.tcp_offset..pkt.tcp_offset + pkt.tcp_header_len];
+        let ip_hdr = &pkt.raw[..pkt.ip_header_len];
+        let base_seq = pkt.tcp_seq();
+        let ip_id = u16::from_be_bytes([pkt.raw[4], pkt.raw[5]]);
+
+        // Build sorted unique split points within bounds
+        let mut points: Vec<usize> = split_points
+            .iter()
+            .filter(|&&p| p > 0 && p < payload.len())
+            .copied()
+            .collect();
+        points.sort_unstable();
+        points.dedup();
+
+        if points.is_empty() {
+            return vec![pkt.raw.clone()];
+        }
+
+        // Determine segment boundaries
+        let mut boundaries = vec![0usize];
+        boundaries.extend(points.iter());
+        boundaries.push(payload.len());
+
+        let mut segments = Vec::new();
+        let n_seg = boundaries.len() - 1;
+
+        for i in 0..n_seg {
+            let start = boundaries[i];
+            let end = boundaries[i + 1];
+            let seg_payload = &payload[start..end];
+
+            // Build segment: IP header + TCP header + payload slice
+            let mut seg = Vec::with_capacity(ip_hdr.len() + tcp_hdr.len() + seg_payload.len());
+            seg.extend_from_slice(ip_hdr);
+            seg.extend_from_slice(tcp_hdr);
+            seg.extend_from_slice(seg_payload);
+
+            // Patch IP total length
+            let total = seg.len() as u16;
+            seg[2..4].copy_from_slice(&total.to_be_bytes());
+
+            // Increment IP ID for each subsequent segment
+            let new_id = ip_id.wrapping_add(i as u16);
+            seg[4..6].copy_from_slice(&new_id.to_be_bytes());
+
+            // Set sequence number
+            let seq = base_seq.wrapping_add(start as u32);
+            let toff = pkt.tcp_offset;
+            seg[toff + 4..toff + 8].copy_from_slice(&seq.to_be_bytes());
+
+            // Clear PSH on all but last segment
+            if i < n_seg - 1 {
+                seg[toff + 13] &= !0x08; // clear PSH
+            }
+
+            segments.push(seg);
+        }
+
+        // Fix checksums on each segment. Both the IP header (total length and
+        // ID were patched above) and the TCP header (sequence number changed)
+        // are invalid until recomputed — and the fix must be written back, not
+        // applied to a discarded parse copy.
+        for seg in &mut segments {
+            if let Some(mut p) = TcpPacket::parse(seg) {
+                super::fix_ipv4_checksum(&mut p);
+                super::fix_tcp_checksum(&mut p);
+                *seg = p.raw;
+            }
+        }
+
+        segments
+    }
+
+    /// Build a fake TLS ClientHello packet from an original, with corrupted
+    /// delivery mechanism so the server discards it but DPI accepts it.
+    ///
+    /// Strategy variants:
+    /// * "pastseq" — seq shifted backwards by offset
+    /// * "ttl" — TTL set below original (dies at hop before server)
+    /// * "randseq" — completely random sequence number
+    /// * "tcp_check" — checksums deliberately corrupted
+    pub fn build_fake_sni_packet(
+        pkt: &TcpPacket,
+        strategy: &str,
+        seq_offset: u32,
+        ttl: u8,
+    ) -> Vec<u8> {
+        let mut fake = pkt.raw.clone();
+
+        // Randomize 32-byte Session ID area to prevent fingerprint correlation
+        let toff = pkt.tcp_offset;
+        let payload_start = toff + pkt.tcp_header_len + 5 /*record*/ + 4 /*hs*/ + 2 /*ver*/;
+        for b in fake.iter_mut().skip(payload_start).take(32) {
+            *b = (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+                >> 3) as u8;
+        }
+
+        match strategy {
+            "pastseq" => {
+                let orig_seq = pkt.tcp_seq();
+                let new_seq = orig_seq.wrapping_sub(seq_offset.max(100));
+                fake[toff + 4..toff + 8].copy_from_slice(&new_seq.to_be_bytes());
+            }
+            "ttl" => {
+                fake[8] = ttl.min(pkt.raw[8].saturating_sub(1)).max(1);
+            }
+            "randseq" => {
+                let rnd = fastrand_u32();
+                fake[toff + 4..toff + 8].copy_from_slice(&rnd.to_be_bytes());
+            }
+            "tcp_check" => {
+                // Fix checksums first, then corrupt
+                fix_checksums_raw(&mut fake);
+                let cp = toff + 16;
+                fake[cp] ^= 0xFF;
+                fake[cp + 1] ^= 0xFF;
+                return fake;
+            }
+            _ => {}
+        }
+
+        fix_checksums_raw(&mut fake);
+        fake
+    }
+
+    /// Build desync packets: RST/FIN/ACK fakes with corrupted checksums
+    /// that poison DPI state machines but are discarded by endpoints.
+    pub fn build_desync_packets(pkt: &TcpPacket, mode: &str, count: u32, ttl: u8) -> Vec<Vec<u8>> {
+        let mut packets = Vec::new();
+        let base_seq = pkt.tcp_seq();
+        let toff = pkt.tcp_offset;
+
+        for i in 0..count {
+            let mut fake = pkt.raw[..toff + pkt.tcp_header_len].to_vec();
+            fake[8] = ttl.saturating_sub(i as u8).max(1);
+
+            let seq = match mode {
+                "rst" | "combo" => base_seq.wrapping_sub(10000u32.wrapping_mul(i)),
+                "fin" => base_seq.wrapping_sub(50000u32 + i * 10000),
+                "ack" => base_seq ^ fastrand_u32(),
+                _ => base_seq.wrapping_sub(10000),
+            };
+            fake[toff + 4..toff + 8].copy_from_slice(&seq.to_be_bytes());
+
+            let flags = match mode {
+                "rst" => {
+                    if i % 2 == 0 {
+                        0x04
+                    } else {
+                        0x14
+                    }
+                } // RST / RST+ACK
+                "fin" => 0x11, // FIN+ACK
+                "ack" => 0x10, // ACK
+                _ => 0x04,
+            };
+            fake[toff + 13] = flags;
+
+            // Corrupt TCP checksum
+            let cp = toff + 16;
+            fake[cp] ^= 0xFF;
+            fake[cp + 1] ^= 0xFF;
+
+            packets.push(fake);
+        }
+
+        packets
+    }
+
+    /// Fast pseudo-random u32 for sequence randomization.
+    fn fastrand_u32() -> u32 {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos();
+        nanos.rotate_left(13) ^ std::process::id()
+    }
+
+    /// Raw checksum corruption helper (both bytes XOR-flipped).
+    fn fix_checksums_raw(raw: &mut [u8]) {
+        let ihl = ((raw[0] & 0x0F) as usize) * 4;
+        // Zero IP checksum then compute
+        raw[10..12].copy_from_slice(&[0, 0]);
+        let mut sum: u32 = 0;
+        for chunk in raw[..ihl].as_chunks::<2>().0 {
+            sum += u16::from_be_bytes(*chunk) as u32;
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        let c = !(sum as u16);
+        raw[10..12].copy_from_slice(&c.to_be_bytes());
+
+        // TCP checksum
+        let toff = ihl;
+        let tcp_len = raw.len() - ihl;
+        raw[toff + 16..toff + 18].copy_from_slice(&[0, 0]);
+        let mut t: u32 = 0;
+        // Pseudo-header
+        for k in (0..8).step_by(2) {
+            t += ((raw[12 + k] as u32) << 8) | raw[13 + k] as u32;
+        }
+        t += 6 + tcp_len as u32;
+        for chunk in raw[ihl..].as_chunks::<2>().0 {
+            t += u16::from_be_bytes(*chunk) as u32;
+        }
+        while t >> 16 != 0 {
+            t = (t & 0xFFFF) + (t >> 16);
+        }
+        let tc = !(t as u16);
+        raw[toff + 16..toff + 18].copy_from_slice(&tc.to_be_bytes());
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn sni_locator_finds_server_name_ext() {
+            // Use the proven wire.rs ClientHello builder
+            let payload = crate::wire::client_hello_record("example.com", 0);
+            let result = locate_sni_offsets(&payload);
+            assert!(
+                result.is_some(),
+                "SNI offsets should be found in {} bytes",
+                payload.len()
+            );
+        }
+
+        #[test]
+        fn sni_locator_handles_no_sni() {
+            let payload = [0u8; 64]; // Not a ClientHello
+            assert!(locate_sni_offsets(&payload).is_none());
+        }
+
+        #[test]
+        fn tcp_segments_preserve_payload() {
+            let payload = vec![0xAA; 100];
+            let raw = crate::wire::data_segment(&payload);
+            let pkt = TcpPacket::parse(&raw).expect("data segment parses");
+
+            let segments = super::build_tcp_segments(&pkt, &[30, 60]);
+            assert_eq!(segments.len(), 3, "two split points yield three segments");
+
+            // Concatenating the per-segment payloads reproduces the original.
+            let reassembled: Vec<u8> = segments
+                .iter()
+                .flat_map(|seg| {
+                    TcpPacket::parse(seg)
+                        .expect("each segment parses")
+                        .tcp_payload()
+                        .to_vec()
+                })
+                .collect();
+            assert_eq!(reassembled, payload, "payload must survive segmentation");
+
+            // Every segment is wire-valid and its sequence advances by the
+            // segment's payload offset.
+            let base = pkt.tcp_seq();
+            let seq_of = |seg: &[u8]| TcpPacket::parse(seg).unwrap().tcp_seq();
+            for seg in &segments {
+                assert!(crate::wire::is_wire_valid(seg), "segment checksums");
+            }
+            assert_eq!(seq_of(&segments[0]), base);
+            assert_eq!(seq_of(&segments[1]), base.wrapping_add(30));
+            assert_eq!(seq_of(&segments[2]), base.wrapping_add(60));
+        }
+
+        #[test]
+        fn debug_sni_parse() {
+            let payload = crate::wire::client_hello_record("example.com", 0);
+            let sni = super::super::extract_tls_sni(&payload);
+            assert!(sni.is_some(), "SNI must be extracted from a ClientHello");
+        }
+    }
+}
+
+#[cfg(test)]
+mod bypass_debug {
+    #[test]
+    fn wire_ch_parses() {
+        let ch = crate::wire::client_hello_record("test.com", 0);
+        let sni = super::extract_tls_sni(&ch);
+        assert!(sni.is_some(), "extract_tls_sni should parse wire CH");
+
+        // Now check locate_sni_offsets with same input
+        let offsets = super::bypass::locate_sni_offsets(&ch);
+        assert!(offsets.is_some(), "locate should find SNI");
     }
 }

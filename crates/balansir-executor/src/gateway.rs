@@ -27,6 +27,32 @@ pub const GATEWAY_NAT_TAG: &str = "balansir:gateway:masq";
 pub const GATEWAY_FWD_TAG: &str = "balansir:gateway:fwd";
 pub const GATEWAY_MGMT_TAG: &str = "balansir:gateway:mgmt";
 const SYSCTL_IP_FORWARD: &str = "/proc/sys/net/ipv4/ip_forward";
+/// IPv6 forwarding — required for a Tailscale exit node to carry IPv6 traffic
+/// for tailnet clients. Best-effort: a kernel without an IPv6 stack lacks the
+/// knob entirely and must not block the IPv4 datapath.
+const SYSCTL_IPV6_FORWARD: &str = "/proc/sys/net/ipv6/conf/all/forwarding";
+
+/// Write a sysctl toggle. A missing knob (`NotFound`) means the kernel has no
+/// such feature (e.g. IPv6 compiled out) — that is not fatal, the datapath is
+/// simply applied without it.
+fn write_sysctl(path: &str, enabled: bool) -> Result<()> {
+    match std::fs::write(path, if enabled { "1\n" } else { "0\n" }) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!(path, "sysctl knob absent; feature unsupported by kernel");
+            Ok(())
+        }
+        Err(e) => Err(balansir_common::Error::Fatal(format!("sysctl {path}: {e}"))),
+    }
+}
+
+/// Read a sysctl toggle as a bool; unreadable/absent reads as `false`.
+fn read_sysctl_bool(path: &str) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false)
+}
 
 /// Privileged gateway datapath mechanism.
 #[async_trait]
@@ -89,17 +115,25 @@ impl NftablesGatewayBackend {
     }
 
     fn set_ip_forward(&self, enabled: bool) -> Result<()> {
-        std::fs::write(SYSCTL_IP_FORWARD, if enabled { "1\n" } else { "0\n" })
-            .map_err(|e| balansir_common::Error::Fatal(format!("sysctl ip_forward: {e}")))?;
+        write_sysctl(SYSCTL_IP_FORWARD, enabled)?;
         tracing::info!(enabled, "set net.ipv4.ip_forward");
         Ok(())
     }
 
     fn ip_forward_enabled(&self) -> bool {
-        std::fs::read_to_string(SYSCTL_IP_FORWARD)
-            .ok()
-            .map(|v| v.trim() == "1")
-            .unwrap_or(false)
+        read_sysctl_bool(SYSCTL_IP_FORWARD)
+    }
+
+    /// Toggle IPv6 forwarding (Tailscale exit-node IPv6). Best-effort: absent
+    /// on kernels without IPv6, never fatal.
+    fn set_ipv6_forward(&self, enabled: bool) -> Result<()> {
+        write_sysctl(SYSCTL_IPV6_FORWARD, enabled)?;
+        tracing::info!(enabled, "set net.ipv6.conf.all.forwarding");
+        Ok(())
+    }
+
+    fn ipv6_forward_enabled(&self) -> bool {
+        read_sysctl_bool(SYSCTL_IPV6_FORWARD)
     }
 
     /// Install the conntrack state handling in the forward chain.
@@ -168,7 +202,7 @@ impl NftablesGatewayBackend {
     /// 1. accept established,related (so responses to RPi-originated flows are
     ///    allowed through the input chain);
     /// 2. accept loopback;
-    /// 3. accept LAN-subnet → {22, 53, 8080, 9090} bound to the LAN interface
+    /// 3. accept LAN-subnet → {22, 53, 8080} bound to the LAN interface
     ///    (SSH, DNS, API, metrics) — never a bare CIDR: if the provider's WAN
     ///    subnet coincides with the LAN CIDR, WAN must not reach the admin
     ///    ports;
@@ -275,6 +309,7 @@ impl GatewayBackend for NftablesGatewayBackend {
             .map_err(balansir_common::Error::Misconfiguration)?;
         self.ensure_base_chains()?;
         self.set_ip_forward(true)?;
+        self.set_ipv6_forward(true)?;
         self.apply_forward_conntrack()?;
         self.apply_nat(config)?;
         self.apply_management(config)?;
@@ -303,6 +338,7 @@ impl GatewayBackend for NftablesGatewayBackend {
         }
         if !removed.is_empty() {
             self.set_ip_forward(false)?;
+            self.set_ipv6_forward(false)?;
         }
         self.clear();
         Ok(GatewayResult {
@@ -338,6 +374,7 @@ impl GatewayBackend for NftablesGatewayBackend {
             lan_interface: lan,
             lan_subnet: subnet,
             ip_forward_enabled: ip_fwd,
+            ipv6_forward_enabled: self.ipv6_forward_enabled(),
             mgmt_ports: if mgmt_present {
                 balansir_common::gateway::DEFAULT_MGMT_PORTS.to_vec()
             } else {
@@ -388,6 +425,7 @@ impl GatewayBackend for RecordOnlyGatewayBackend {
                 lan_interface: Some(c.lan_interface.clone()),
                 lan_subnet: Some(c.lan_subnet.clone()),
                 ip_forward_enabled: true,
+                ipv6_forward_enabled: false,
                 mgmt_ports: balansir_common::gateway::DEFAULT_MGMT_PORTS.to_vec(),
                 wan_input_blocked: true,
             },
@@ -481,6 +519,28 @@ mod tests {
         assert!(rendered.contains(&"oifname".to_string()));
         assert!(rendered.contains(&"\"eth1\"".to_string()));
         assert!(rendered.contains(&"masquerade".to_string()));
+    }
+
+    /// A kernel without the feature has no sysctl knob (`NotFound`): the
+    /// datapath must still apply (IPv6 forwarding is best-effort).
+    #[test]
+    fn sysctl_write_tolerates_missing_knob() {
+        let missing = "/balansir-does-not-exist/proc/sys/net/ipv6/forwarding";
+        assert!(write_sysctl(missing, true).is_ok());
+    }
+
+    #[test]
+    fn sysctl_bool_roundtrip() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("balansir-sysctl-roundtrip-{}", std::process::id()));
+        let path = path.to_str().unwrap();
+
+        assert!(!read_sysctl_bool(path), "absent file reads as false");
+        write_sysctl(path, true).unwrap();
+        assert!(read_sysctl_bool(path));
+        write_sysctl(path, false).unwrap();
+        assert!(!read_sysctl_bool(path));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

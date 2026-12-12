@@ -422,7 +422,10 @@ impl SubsystemManager {
     /// Derive per-interface throughput from consecutive counter samples and
     /// publish it into the snapshot (single source of truth for the dashboard).
     async fn update_interface_rates(&self, interfaces: &[balansir_common::network::InterfaceInfo]) {
-        let now_ms = crate::system_stats::now_ms();
+        // Monotonic: throughput is a counter delta over an interval; a wall
+        // clock that starts at 0 (no RTC) or takes an NTP step would produce a
+        // zero or wildly wrong rate for a sample.
+        let now_ms = balansir_common::time::monotonic_now_ms() as u64;
         let prev_map = self.last_counters.read().await.clone();
 
         let mut rates: Vec<balansir_common::subsystems::InterfaceRate> =
@@ -1062,7 +1065,7 @@ mod tests {
         async fn qos_op(&self, op: &QosOp) -> Result<QosResult, String> {
             match op {
                 QosOp::Apply(config) => {
-                    let mut applied = self.applied.lock().unwrap();
+                    let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
                     applied.retain(|q| q.interface != config.interface);
                     applied.push(AppliedQdisc {
                         interface: config.interface.clone(),
@@ -1096,7 +1099,11 @@ mod tests {
             }
         }
         async fn qos_state(&self, _interface: &str) -> Result<Vec<AppliedQdisc>, String> {
-            Ok(self.applied.lock().unwrap().clone())
+            Ok(self
+                .applied
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone())
         }
         async fn qos_capabilities(&self) -> Result<QosCapabilities, String> {
             Ok(QosCapabilities {
@@ -1392,16 +1399,19 @@ mod tests {
     #[tokio::test]
     async fn orphan_qdiscs_are_removed() {
         let exec = Arc::new(FakeExec::new());
-        exec.applied.lock().unwrap().push(AppliedQdisc {
-            interface: "eth1".into(),
-            index: 1,
-            handle: "b51:0".into(),
-            parent: "ffff:fff1".into(),
-            kind: Some("fq_codel".into()),
-            our_identity: true,
-            stats: None,
-            bandwidth_bps: None,
-        });
+        exec.applied
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(AppliedQdisc {
+                interface: "eth1".into(),
+                index: 1,
+                handle: "b51:0".into(),
+                parent: "ffff:fff1".into(),
+                kind: Some("fq_codel".into()),
+                our_identity: true,
+                stats: None,
+                bandwidth_bps: None,
+            });
         let manager = Arc::new(SubsystemManager::new(exec.clone()));
         manager.refresh().await;
 

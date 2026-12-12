@@ -107,10 +107,10 @@ impl DpiManager {
             );
             let engine = Arc::new(engine);
             let mut discovery = std::sync::Arc::new(crate::b4_discovery::DiscoveryManager::new());
-            {
-                let dm_mut = std::sync::Arc::get_mut(&mut discovery)
-                    .expect("fresh Arc has unique ownership");
+            if let Some(dm_mut) = std::sync::Arc::get_mut(&mut discovery) {
                 dm_mut.attach_engine(Arc::clone(&engine));
+            } else {
+                tracing::warn!("B4 discovery Arc was shared; engine not attached");
             }
             Ok(Self {
                 inner: Some(DpiInner {

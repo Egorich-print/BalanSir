@@ -152,7 +152,8 @@ impl NftablesBackend {
             spec.push(' ');
             spec.push_str(part);
         }
-        spec.push_str(" }");
+        // nft batch mode requires a trailing semicolon inside braces.
+        spec.push_str(" ; }");
         self.create_if_absent(
             ["add", "chain", "inet", &self.table_name, name, &spec],
             "chain",

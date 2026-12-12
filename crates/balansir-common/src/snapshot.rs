@@ -3,19 +3,29 @@
 use crate::plan::PlanMetadata;
 use crate::{ActualState, DesiredState};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// A consistent point-in-time snapshot: desired + actual + plan metadata.
 ///
 /// Used for rollback (restore previous snapshot) and crash recovery.
+///
+/// `desired`/`actual` are shared (`Arc`) so the coordinator can hand the same
+/// allocation to the planner, the snapshot and the rollback instead of cloning
+/// the whole state on every reconcile (TECH_DEBT M2). `serde` serializes the
+/// inner value transparently.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
-    pub desired: DesiredState,
-    pub actual: ActualState,
+    pub desired: Arc<DesiredState>,
+    pub actual: Arc<ActualState>,
     pub metadata: PlanMetadata,
 }
 
 impl Snapshot {
-    pub fn new(desired: DesiredState, actual: ActualState, metadata: PlanMetadata) -> Self {
+    pub fn new(
+        desired: Arc<DesiredState>,
+        actual: Arc<ActualState>,
+        metadata: PlanMetadata,
+    ) -> Self {
         Self {
             desired,
             actual,
@@ -29,11 +39,12 @@ mod tests {
     use super::*;
     use crate::plan::ReconciliationPlan;
     use crate::{Action, DesiredRule};
+    use std::sync::Arc;
 
     #[test]
     fn test_snapshot_roundtrip_postcard() {
         let snapshot = Snapshot {
-            desired: DesiredState {
+            desired: Arc::new(DesiredState {
                 rules: vec![DesiredRule {
                     id: 1,
                     action: Action::Allow,
@@ -41,15 +52,15 @@ mod tests {
                     flow: None,
                 }],
                 drivers: vec![],
-            },
-            actual: ActualState {
+            }),
+            actual: Arc::new(ActualState {
                 active_rules: vec![crate::ActualRule {
                     id: 1,
                     action: Action::Allow,
                     rule_id: Some(1),
                     flow: None,
                 }],
-            },
+            }),
             metadata: PlanMetadata::new(1),
         };
 

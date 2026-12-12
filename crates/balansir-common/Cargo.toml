@@ -6,7 +6,7 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-tokio = { workspace = true, features = ["net", "io-util", "fs", "sync"] }
+tokio = { workspace = true, features = ["net", "io-util", "fs", "sync", "time"] }
 postcard.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -24,6 +24,7 @@ chrono.workspace = true
 uuid.workspace = true
 balansir-vpn = { path = "../balansir-vpn" }
 balansir-health = { path = "../balansir-health" }
+balansir-platform = { path = "../balansir-platform" }
 
 [dev-dependencies]
 tempfile = "3"

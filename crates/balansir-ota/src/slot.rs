@@ -8,10 +8,43 @@
 //! - Boot attempt counting and rollback logic
 
 use balansir_common::{Error, Result};
+use balansir_platform::{PlatformDescriptor, StorageLayout};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
+
+/// Platform-aware helpers (the only place that knows concrete device names).
+fn platform_storage() -> StorageLayout {
+    PlatformDescriptor::detect().storage.with_env_overrides()
+}
+
+fn metadata_path() -> PathBuf {
+    platform_storage().boot_metadata_path()
+}
+
+/// Remaining boot attempts for a candidate slot, *derived* from the attempt
+/// counters that `balansir-boot-verify` (`boot-attempts`) and the initramfs
+/// gate (`early-attempts`) actually maintain — not stored in the metadata.
+///
+/// The old metadata `tries_remaining` field was never decremented and
+/// disagreed with those counters; deriving it keeps the WebUI honest. Returns
+/// `None` when no candidate boot is in progress (no counter file present).
+pub fn tries_remaining() -> Option<u8> {
+    let dir = metadata_path().parent().map(Path::to_path_buf)?;
+    let read = |name: &str| -> u8 {
+        std::fs::read_to_string(dir.join(name))
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(0)
+    };
+    let boot = read("boot-attempts");
+    let early = read("early-attempts");
+    if boot == 0 && early == 0 {
+        return None;
+    }
+    Some(BOOT_ATTEMPT_BUDGET.saturating_sub(boot.max(early)))
+}
 
 /// Slot identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,11 +113,6 @@ pub struct BootMetadata {
     /// Slot selected for next boot (may differ from active during update).
     pub next_slot: Slot,
 
-    /// Number of remaining boot attempts for next_slot.
-    /// Decrements on each boot failure.
-    #[serde(default = "default_tries")]
-    pub tries_remaining: u8,
-
     /// Boot state machine.
     #[serde(default)]
     pub state: BootState,
@@ -113,9 +141,9 @@ pub struct BootMetadata {
     pub test_save_path: Option<PathBuf>,
 }
 
-fn default_tries() -> u8 {
-    3
-}
+/// Boot-verify and initramfs-gate attempt budgets. Must match
+/// `balansir-boot-verify`'s `MAX_BOOT_ATTEMPTS` and the gate's `EARLY_LIMIT`.
+const BOOT_ATTEMPT_BUDGET: u8 = 3;
 
 /// Boot state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -137,7 +165,6 @@ impl Default for BootMetadata {
         Self {
             active_slot: Slot::A,
             next_slot: Slot::A,
-            tries_remaining: 3,
             state: BootState::Confirmed,
             active_version: "unknown".into(),
             next_version: String::new(),
@@ -150,8 +177,14 @@ impl Default for BootMetadata {
 }
 
 impl BootMetadata {
-    /// Path to the metadata file on the persistent partition.
+    /// Legacy path retained for docs; real path comes from `metadata_path()` via HAL.
+    #[allow(dead_code)]
     const METADATA_PATH: &'static str = "/persistent/ota/boot-metadata.toml";
+
+    /// Current platform's metadata path (HAL-driven).
+    pub fn metadata_path() -> PathBuf {
+        metadata_path()
+    }
 
     /// Create metadata with a custom path (for testing).
     #[cfg(test)]
@@ -172,8 +205,8 @@ impl BootMetadata {
             .map_err(|e| Error::Misconfiguration(format!("parse boot metadata: {e}")))?;
         meta.test_save_path = Some(path.to_path_buf());
         debug!(
-            "Loaded OTA boot metadata: active={} state={:?} tries={}",
-            meta.active_slot, meta.state, meta.tries_remaining
+            "Loaded OTA boot metadata: active={} state={:?}",
+            meta.active_slot, meta.state
         );
         Ok(meta)
     }
@@ -195,38 +228,48 @@ impl BootMetadata {
         fs::rename(&tmp_path, path).map_err(Error::Io)?;
 
         debug!(
-            "Saved OTA boot metadata: active={} state={:?} tries={}",
-            self.active_slot, self.state, self.tries_remaining
+            "Saved OTA boot metadata: active={} state={:?}",
+            self.active_slot, self.state
         );
         Ok(())
     }
 
-    /// Load metadata from persistent storage.
+    /// Load metadata from persistent storage (platform-aware).
     pub fn load() -> Result<Self> {
-        let path = Path::new(Self::METADATA_PATH);
+        let path = metadata_path();
         if !path.exists() {
-            info!("No OTA boot metadata found, creating default (Slot A)");
+            info!(
+                "No OTA boot metadata found at {} — creating default (Slot A)",
+                path.display()
+            );
             let meta = Self::default();
             meta.save()?;
             return Ok(meta);
         }
 
-        let content = fs::read_to_string(path).map_err(Error::Io)?;
+        let content = fs::read_to_string(&path).map_err(Error::Io)?;
         let meta: BootMetadata = toml::from_str(&content)
             .map_err(|e| Error::Misconfiguration(format!("parse boot metadata: {e}")))?;
         debug!(
-            "Loaded OTA boot metadata: active={} state={:?} tries={}",
-            meta.active_slot, meta.state, meta.tries_remaining
+            "Loaded OTA boot metadata: active={} state={:?}",
+            meta.active_slot, meta.state
         );
         Ok(meta)
     }
 
-    /// Save metadata atomically.
+    /// Save metadata atomically AND durably (platform-aware).
+    ///
+    /// M9: this record decides which rootfs the device trusts after reboot;
+    /// losing the tail of this write to a power cut must be impossible.
+    /// Atomicity comes from tmp+rename; durability from fsync of the file
+    /// AND its parent directory (rename is only as durable as the directory
+    /// entry behind it).
     pub fn save(&self) -> Result<()> {
+        let default_path = metadata_path();
         let path: &Path = if let Some(ref p) = self.test_save_path {
             p.as_ref()
         } else {
-            Path::new(Self::METADATA_PATH)
+            &default_path
         };
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(Error::Io)?;
@@ -235,14 +278,25 @@ impl BootMetadata {
         let content = toml::to_string_pretty(self)
             .map_err(|e| Error::Misconfiguration(format!("serialize boot metadata: {e}")))?;
 
-        // Atomic write: write to temp then rename
+        // Atomic write: write to temp, fsync, rename, fsync dir.
         let tmp_path = path.with_extension("toml.tmp");
-        fs::write(&tmp_path, content).map_err(Error::Io)?;
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&tmp_path).map_err(Error::Io)?;
+            f.write_all(content.as_bytes()).map_err(Error::Io)?;
+            f.sync_all().map_err(Error::Io)?;
+        }
         fs::rename(&tmp_path, path).map_err(Error::Io)?;
+        // fsync the directory so the rename itself survives power loss.
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
 
         debug!(
-            "Saved OTA boot metadata: active={} state={:?} tries={}",
-            self.active_slot, self.state, self.tries_remaining
+            "Saved OTA boot metadata: active={} state={:?}",
+            self.active_slot, self.state
         );
         Ok(())
     }
@@ -266,7 +320,6 @@ impl BootMetadata {
             self.next_slot = self.active_slot;
             self.next_version = String::new();
             self.state = BootState::Confirmed;
-            self.tries_remaining = 3;
             self.last_successful_boot = current_timestamp();
             self.save()?;
         } else if self.state == BootState::Pending {
@@ -276,7 +329,6 @@ impl BootMetadata {
             self.active_slot = self.next_slot;
             self.active_version = version;
             self.state = BootState::Confirmed;
-            self.tries_remaining = 3;
             self.last_successful_boot = current_timestamp();
             self.save()?;
         }
@@ -293,7 +345,6 @@ impl BootMetadata {
         self.state = BootState::RollingBack;
         self.next_slot = self.active_slot;
         self.next_version = self.active_version.clone();
-        self.tries_remaining = 3;
         self.rollback_count += 1;
         self.last_rollback_reason = reason;
         // NB: we keep the RollingBack state until the caller switches the boot
@@ -305,6 +356,39 @@ impl BootMetadata {
     /// Force rollback (manual trigger).
     pub fn force_rollback(&mut self, reason: String) -> Result<()> {
         self.initiate_rollback(reason)
+    }
+
+    /// Reconcile persisted state against the slot that ACTUALLY booted
+    /// (M9 crash-consistency).
+    ///
+    /// The update sequence writes metadata (Pending) BEFORE switching the
+    /// boot cmdline, so a power cut between the two steps leaves metadata
+    /// pointing at a candidate that never ran. Without reconciliation,
+    /// boot-confirm would then "confirm" whatever booted — possibly the OLD
+    /// slot — as the new active. This function detects exactly that case:
+    ///
+    /// * Pending/Trying + booted != next_slot → stale intent: revert to
+    ///   Confirmed on the booted slot, return true (metadata was rewritten);
+    /// * anything else → consistent, return false.
+    pub fn reconcile_with_booted(&mut self, booted: Slot) -> Result<bool> {
+        if !matches!(self.state, BootState::Pending | BootState::Trying) {
+            return Ok(false);
+        }
+        if self.next_slot == booted {
+            return Ok(false); // the candidate really is what we booted
+        }
+        warn!(
+            "stale boot intent: metadata targets slot {} but device booted {} \
+             — clearing pending state",
+            self.next_slot, booted
+        );
+        self.active_slot = booted;
+        self.active_version = "unknown".into();
+        self.next_slot = booted;
+        self.next_version = String::new();
+        self.state = BootState::Confirmed;
+        self.save()?;
+        Ok(true)
     }
 }
 
@@ -371,14 +455,16 @@ impl BootPartition {
         Ok(())
     }
 
-    /// Detect current boot slot from cmdline.
+    /// Detect current boot slot from cmdline (HAL-aware, supports vda/mock).
     pub fn detect_current_slot(&self) -> Result<Slot> {
         let cmdline = self.read_cmdline()?;
-        if cmdline.contains("balansir_slot=B") || cmdline.contains("root=/dev/mmcblk0p3") {
-            Ok(Slot::B)
-        } else {
-            Ok(Slot::A)
+        if let Some(plat) = StorageLayout::slot_from_cmdline(&cmdline) {
+            return Ok(match plat {
+                balansir_platform::Slot::A => Slot::A,
+                balansir_platform::Slot::B => Slot::B,
+            });
         }
+        Ok(Slot::A)
     }
 }
 
@@ -422,7 +508,6 @@ mod tests {
         let meta = BootMetadata::default();
         assert_eq!(meta.active_slot, Slot::A);
         assert_eq!(meta.state, BootState::Confirmed);
-        assert_eq!(meta.tries_remaining, 3);
     }
 
     #[test]
@@ -463,6 +548,43 @@ mod tests {
         assert_eq!(meta.active_version, "v2");
     }
 
+    /// M9 crash-consistency: metadata says Pending(B) but the device booted
+    /// A (crash between metadata write and cmdline switch) → reconcile must
+    /// clear the stale intent and pin Confirmed on what actually booted.
+    #[test]
+    fn stale_pending_is_reconciled_to_booted_slot() {
+        let mut meta = test_meta();
+        meta.state = BootState::Pending;
+        meta.next_slot = Slot::B;
+        meta.active_slot = Slot::A;
+        let changed = meta.reconcile_with_booted(Slot::A).unwrap();
+        assert!(changed, "stale intent must be rewritten");
+        assert_eq!(meta.state, BootState::Confirmed);
+        assert_eq!(meta.active_slot, Slot::A);
+        assert_eq!(meta.next_slot, Slot::A);
+    }
+
+    /// Pending(B) + booted B is consistent: reconcile is a no-op.
+    #[test]
+    fn consistent_pending_survives_reconcile() {
+        let mut meta = test_meta();
+        meta.state = BootState::Pending;
+        meta.next_slot = Slot::B;
+        meta.active_slot = Slot::A;
+        assert!(!meta.reconcile_with_booted(Slot::B).unwrap());
+        assert_eq!(meta.state, BootState::Pending);
+        assert_eq!(meta.next_slot, Slot::B);
+    }
+
+    /// Confirmed state never reconciles (normal boots are not stale).
+    #[test]
+    fn confirmed_state_is_not_touched_by_reconcile() {
+        let mut meta = test_meta();
+        assert!(!meta.reconcile_with_booted(Slot::B).unwrap());
+        assert_eq!(meta.state, BootState::Confirmed);
+        assert_eq!(meta.active_slot, Slot::A, "confirmed active unchanged");
+    }
+
     #[test]
     fn rollback_targets_the_active_slot_and_keeps_state() {
         // Mission §13: rollback must keep RollingBack (not immediately
@@ -492,20 +614,14 @@ mod tests {
 mod state_machine_tests {
     use super::*;
 
-    /// Helper: create a test metadata with a custom save path.
-    fn test_meta() -> BootMetadata {
-        let dir = tempfile::tempdir().unwrap();
-        let mut meta = BootMetadata::default();
-        meta.test_save_path = Some(dir.path().join("boot_meta.toml").to_path_buf());
-        meta
-    }
-
     /// Confirmed(A) → force_rollback → still A (no-op rollback is safe).
     #[test]
     fn rollback_from_confirmed_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
-        let mut meta = BootMetadata::default();
-        meta.test_save_path = Some(dir.path().join("boot_meta.toml"));
+        let mut meta = BootMetadata {
+            test_save_path: Some(dir.path().join("boot_meta.toml")),
+            ..BootMetadata::default()
+        };
         assert_eq!(meta.active_slot, Slot::A);
         meta.force_rollback("test".into()).unwrap();
         assert_eq!(meta.active_slot, Slot::A);
@@ -521,7 +637,6 @@ mod state_machine_tests {
         let meta = BootMetadata::default();
         assert_eq!(meta.active_slot, Slot::A);
         assert_eq!(meta.next_slot, Slot::A);
-        assert_eq!(meta.tries_remaining, 3);
         assert_eq!(meta.state, BootState::Confirmed);
         assert_eq!(meta.active_version, "unknown");
         assert_eq!(meta.last_successful_boot, 0);
@@ -548,11 +663,11 @@ mod state_machine_tests {
     fn save_load_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("meta.toml");
-        let mut meta = BootMetadata::default();
-        meta.active_version = "0.4.0-test".into();
-        meta.test_save_path = Some(path.clone());
-        // Use the internal save via test_save_path
-        serde_json::json!({}); // just to use the import
+        let meta = BootMetadata {
+            active_version: "0.4.0-test".into(),
+            test_save_path: Some(path.clone()),
+            ..BootMetadata::default()
+        };
         let content = toml::to_string_pretty(&meta).unwrap();
         std::fs::write(&path, content).unwrap();
 

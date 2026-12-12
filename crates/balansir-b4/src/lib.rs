@@ -13,6 +13,8 @@ pub mod config;
 #[cfg(target_os = "linux")]
 pub mod engine;
 pub mod geosite;
+#[cfg(target_os = "linux")]
+pub mod inject;
 pub mod nfq;
 #[cfg(target_os = "linux")]
 pub mod nfqueue;
@@ -21,6 +23,7 @@ pub mod reassembly;
 pub mod set;
 pub mod set_apply;
 pub mod strategies;
+pub mod wire;
 
 pub use config::B4Config;
 #[cfg(target_os = "linux")]

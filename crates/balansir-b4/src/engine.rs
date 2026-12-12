@@ -11,6 +11,10 @@ use crate::strategies::{EngineConfig, Strategy};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+/// Who emits the tail IP fragment for the fragmentation plane.
+#[cfg(target_os = "linux")]
+type Injector = Arc<dyn crate::inject::PacketInjector>;
+
 /// Statistics exposed to the daemon/WebUI.
 #[derive(Debug, Default, Clone)]
 pub struct B4Stats {
@@ -121,6 +125,20 @@ impl B4Engine {
         let ports = self.ports.clone();
         let udp_ports = self.udp_ports.clone();
         let queue = std::sync::Arc::new(queue);
+        // Tail-fragment injector for the fragmentation plane. Without it the
+        // plane MUST NOT run: emitting only frag1 truncates the flow. A
+        // missing CAP_NET_RAW degrades fragmentation to pass-through (honest
+        // no-op), never to packet destruction.
+        let injector: Option<Injector> = match crate::inject::RawIpInjector::new() {
+            Ok(sock) => Some(Arc::new(sock)),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "b4 engine: raw-IP injection unavailable — fragmentation strategies disabled"
+                );
+                None
+            }
+        };
 
         tokio::task::spawn_blocking(move || {
             tracing::info!("b4 engine: interception thread started");
@@ -139,6 +157,7 @@ impl B4Engine {
                     &ports,
                     &udp_ports,
                     &mut reassembler,
+                    injector.as_ref(),
                 )
             }));
             let outcome = match outcome {
@@ -200,6 +219,7 @@ fn interception_loop(
     ports: &[u16],
     udp_ports: &[u16],
     reassembler: &mut crate::reassembly::TcpReassembler,
+    injector: Option<&Injector>,
 ) {
     while running.load(Ordering::SeqCst) {
         let packet = match queue.recv_packet() {
@@ -315,7 +335,7 @@ fn interception_loop(
         // If a full set matches, apply it (mission §6). Legacy profiles still
         // work when no set matches.
         if let Some(set) = set {
-            if let Some(outcome) = apply_set_to_tcp(set, &tcp, queue, stats, packet.packet_id) {
+            if apply_set_to_tcp(set, &tcp, queue, stats, packet.packet_id, injector).is_some() {
                 continue; // handled (mutated / fragmented / dropped)
             }
             stats.accepted.fetch_add(1, Ordering::Relaxed);
@@ -403,7 +423,7 @@ fn interception_loop(
 /// Whether a strategy set's targets match a hostname. Literal SNI domains plus
 /// geosite categories are checked; the geosite store is consulted lazily via
 /// the host's suffix/domain form (the store's `matches` handles exact+suffix).
-fn set_matches_host(set: &crate::set::B4Set, host: &str) -> bool {
+pub(crate) fn set_matches_host(set: &crate::set::B4Set, host: &str) -> bool {
     if !set.enabled {
         return false;
     }
@@ -432,23 +452,39 @@ fn set_matches_host(set: &crate::set::B4Set, host: &str) -> bool {
 
 /// Apply a full strategy set to one TCP packet. Returns `Some(())` if the
 /// packet was handled (verdict sent); `None` when the caller should accept it.
+///
+/// Fragmentation plane (M9): BOTH fragments reach the wire. The tail fragment
+/// goes out via the raw-IP injector; the head fragment is the NFQUEUE verdict.
+/// If injection is unavailable or fails, the ORIGINAL packet is accepted
+/// whole — truncating a flow is never an acceptable degradation (the pre-M9
+/// bug that hung every matched ClientHello).
 fn apply_set_to_tcp(
     set: &crate::set::B4Set,
     tcp: &TcpPacket,
     queue: &std::sync::Arc<NfQueue>,
     stats: &Arc<AtomicU64Arr>,
     packet_id: u32,
+    injector: Option<&Injector>,
 ) -> Option<()> {
     // Fragmentation plane: split data-bearing TLS segments into two IP
-    // fragments (the first replaces the original; the second is injected).
+    // fragments. The tail fragment is injected (raw IP socket) BEFORE the
+    // head-fragment verdict, so on the wire the tail leads — disorder by
+    // construction, and the only ordering userspace can guarantee.
     if let Some((frag1, frag2)) = crate::set_apply::fragment_for(set, tcp) {
-        // Send the second fragment via the same queue? NFQUEUE verdicts are
-        // per-packet; injecting a second packet requires a raw socket. For the
-        // engine we keep it simple: emit frag1 as the verdict payload and log
-        // frag2 (a full inline implementation would inject it via a raw IP
-        // socket — handled by the daemon's DPI manager hook).
+        let Some(injector) = injector else {
+            // No injector → fragmentation cannot be done correctly; pass the
+            // original segment through untouched instead of truncating it.
+            tracing::debug!("b4 fragmentation skipped: no raw-IP injector");
+            return None;
+        };
+        // Inject the tail FIRST: on failure the flow must not lose bytes, so
+        // fall back to accepting the original packet verbatim.
+        if let Err(e) = injector.send(&frag2) {
+            stats.errors.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(error = %e, "b4 tail-fragment injection failed; passing packet through");
+            return None;
+        }
         stats.mutated.fetch_add(1, Ordering::Relaxed);
-        let _ = frag2;
         if queue
             .verdict(packet_id, crate::nfq::NF_ACCEPT, Some(&frag1))
             .is_err()
@@ -460,8 +496,7 @@ fn apply_set_to_tcp(
 
     // Standard plane: MSS/SACK/TTL/pastseq.
     let is_syn = tcp.tcp_flags() & 0x02 != 0;
-    let is_first = tcp.tcp_payload().len() > 0;
-    match crate::set_apply::apply_tcp(set, tcp, is_syn, is_first) {
+    match crate::set_apply::apply_tcp(set, tcp, is_syn) {
         crate::set_apply::ApplyOutcome::Mutated(bytes) => {
             stats.mutated.fetch_add(1, Ordering::Relaxed);
             if queue

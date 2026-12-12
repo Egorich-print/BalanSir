@@ -38,6 +38,9 @@ pub enum Error {
     #[error("IPC violation: {0}")]
     IpcViolation(String),
 
+    #[error("IPC request timed out")]
+    Timeout,
+
     #[error("Unauthorized: UID {uid} not in allowed list {allowed:?}")]
     Unauthorized { uid: u32, allowed: Vec<u32> },
 

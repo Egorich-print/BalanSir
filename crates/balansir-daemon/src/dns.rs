@@ -161,8 +161,8 @@ fn parse_socks5_addr(bytes: &[u8]) -> io::Result<SocketAddr> {
     }
     match bytes[0] {
         0x01 => {
-            // IPv4: 4 bytes + 2 port
-            if bytes.len() < 6 {
+            // IPv4: ATYP(1) + 4 bytes + 2 port = 7 bytes required.
+            if bytes.len() < 7 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "Short IPv4"));
             }
             let ip = std::net::Ipv4Addr::new(bytes[1], bytes[2], bytes[3], bytes[4]);
@@ -170,14 +170,15 @@ fn parse_socks5_addr(bytes: &[u8]) -> io::Result<SocketAddr> {
             Ok(SocketAddr::from((ip, port)))
         }
         0x04 => {
-            // IPv6: 16 bytes + 2 port
-            if bytes.len() < 18 {
+            // IPv6: ATYP(1) + 16 bytes + 2 port = 19 bytes required.
+            if bytes.len() < 19 {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "Short IPv6"));
             }
             let mut octets = [0u8; 16];
             octets.copy_from_slice(&bytes[1..17]);
             let ip = std::net::Ipv6Addr::from(octets);
-            let port = u16::from_be_bytes([bytes[18], bytes[19]]);
+            // Port directly follows the 16 address bytes (indices 17, 18).
+            let port = u16::from_be_bytes([bytes[17], bytes[18]]);
             Ok(SocketAddr::from((ip, port)))
         }
         _ => Err(io::Error::new(
@@ -261,9 +262,17 @@ impl DnsCache {
         }
         let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= cap {
-            cache.retain(|_, (_, exp)| *exp > Instant::now());
+            let now = Instant::now();
+            cache.retain(|_, (_, exp)| *exp > now);
             if cache.len() >= cap {
-                cache.clear();
+                // Still full: evict the oldest quarter instead of clearing the
+                // whole cache. Every entry shares CACHE_TTL, so the earliest
+                // expiry is the oldest insertion — evicting those keeps the
+                // hot entries and avoids a thundering-herd re-resolve.
+                let mut expiries: Vec<Instant> = cache.values().map(|(_, exp)| *exp).collect();
+                expiries.sort_unstable();
+                let cut = expiries[expiries.len() / 4];
+                cache.retain(|_, (_, exp)| *exp > cut);
             }
         }
         cache.insert(query, (response, Instant::now() + CACHE_TTL));
@@ -282,8 +291,13 @@ async fn forward_query(
     let mut buf = vec![0u8; 4096];
     let result = match socks5_relay {
         Some(relay) => {
-            relay.send(query, upstream).await.ok()?;
-            relay.recv(&mut buf).await.ok()
+            // Bound the whole SOCKS exchange: a wedged relay must not stall the
+            // forward loop head-of-line (the direct path is already bounded).
+            let exchange = async {
+                relay.send(query, upstream).await.ok()?;
+                relay.recv(&mut buf).await.ok()
+            };
+            tokio::time::timeout(FORWARD_TIMEOUT, exchange).await.ok()?
         }
         None => {
             let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
@@ -392,6 +406,7 @@ async fn forward_loop(
     registry: Option<Arc<DnsRegistry>>,
     filter: DnsFilterSets,
     vpn_proxy: Arc<Mutex<Option<SocketAddr>>>,
+    query_log: Option<std::sync::Arc<crate::dns_log::DnsQueryLog>>,
 ) {
     let mut round_robin = 0usize;
     let mut buf = vec![0u8; 4096];
@@ -450,17 +465,32 @@ async fn forward_loop(
         if decision == DomainDecision::Block {
             let response = nxdomain_response(&query);
             let _ = socket.send_to(&response, peer).await;
+            if let Some(ql) = &query_log {
+                ql.record(crate::dns_log::DnsQueryEntry {
+                    ts_ms: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64,
+                    client: peer.ip().to_string(),
+                    domain: crate::dns_plane::query_name(&query).unwrap_or_default(),
+                    qtype: dns_qtype_str(&query),
+                    outcome: crate::dns_log::QueryOutcome::Blocked,
+                    latency_us: 0,
+                });
+            }
             continue;
         }
 
-        let response = match cache.get(&query) {
-            Some(r) => Some(r),
+        let (response, outcome_kind) = match cache.get(&query) {
+            Some(r) => (Some(r), crate::dns_log::QueryOutcome::Cached),
             None => {
                 let mut response = None;
+                let mut kind = crate::dns_log::QueryOutcome::Failed;
                 for offset in 0..upstreams.len() {
                     let idx = (round_robin + offset) % upstreams.len();
                     if let Some(r) = forward_query(&query, upstreams[idx], socks5_relay_ref).await {
                         response = Some(r);
+                        kind = crate::dns_log::QueryOutcome::Upstream;
                         break;
                     }
                 }
@@ -475,13 +505,70 @@ async fn forward_loop(
                         }
                     }
                 }
-                response
+                (response, kind)
             }
         };
 
         if let Some(r) = response {
             let _ = socket.send_to(&r, peer).await;
+            if let Some(ql) = &query_log {
+                ql.record(crate::dns_log::DnsQueryEntry {
+                    ts_ms: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64,
+                    client: peer.ip().to_string(),
+                    domain: crate::dns_plane::query_name(&query).unwrap_or_default(),
+                    qtype: dns_qtype_str(&query),
+                    outcome: outcome_kind,
+                    latency_us: 0,
+                });
+            }
         }
+    }
+}
+
+/// Extract a human-readable query type string from the raw DNS packet.
+/// Walks QNAME labels safely, then reads QTYPE (2 bytes). Returns e.g. "A", "AAAA", "TXT".
+fn dns_qtype_str(query: &[u8]) -> String {
+    if query.len() < 14 {
+        return "UNKNOWN".into();
+    }
+    // Skip 12-byte header, walk QNAME labels.
+    let mut pos = 12usize;
+    while pos < query.len() {
+        let len = query[pos] as usize;
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        // Pointer compression should not appear in queries (only responses), but handle gracefully.
+        if len & 0xC0 == 0xC0 {
+            pos += 2;
+            break;
+        }
+        pos += 1 + len;
+        if pos >= query.len() {
+            return "UNKNOWN".into();
+        }
+    }
+    if pos + 2 > query.len() {
+        return "UNKNOWN".into();
+    }
+    let qtype = u16::from_be_bytes([query[pos], query[pos + 1]]);
+    match qtype {
+        1 => "A".into(),
+        2 => "NS".into(),
+        5 => "CNAME".into(),
+        6 => "SOA".into(),
+        12 => "PTR".into(),
+        15 => "MX".into(),
+        16 => "TXT".into(),
+        28 => "AAAA".into(),
+        33 => "SRV".into(),
+        255 => "ANY".into(),
+        65 => "HTTPS".into(),
+        _ => format!("TYPE{qtype}"),
     }
 }
 
@@ -500,6 +587,8 @@ pub struct DnsForwarderDriver {
     /// Shared VPN SOCKS5 proxy address. When set, upstream DNS queries are
     /// sent through this proxy via SOCKS5 UDP associate.
     vpn_proxy: Arc<Mutex<Option<SocketAddr>>>,
+    /// M11: shared query log for the DNS dashboard.
+    query_log: Option<std::sync::Arc<crate::dns_log::DnsQueryLog>>,
 }
 
 impl DnsForwarderDriver {
@@ -514,7 +603,13 @@ impl DnsForwarderDriver {
             local: None,
             registry: None,
             vpn_proxy: Arc::new(Mutex::new(None)),
+            query_log: Some(std::sync::Arc::new(crate::dns_log::DnsQueryLog::new(4096))),
         }
+    }
+
+    /// Access the shared DNS query log for API/dashboard consumption.
+    pub fn query_log(&self) -> Option<std::sync::Arc<crate::dns_log::DnsQueryLog>> {
+        self.query_log.clone()
     }
 
     /// Attach the shared `DnsRegistry` so forwarded responses become policy
@@ -567,27 +662,25 @@ impl ComponentDriver for DnsForwarderDriver {
             ))
         })?;
         let local = socket.local_addr().ok();
+        if self.config.listen.ip().is_loopback() {
+            tracing::warn!(
+                listen = %self.config.listen,
+                "DNS forwarder bound to loopback: LAN clients cannot use it as a resolver. \
+                 Set listen = \"0.0.0.0:53\" in the DNS config to serve the LAN."
+            );
+        }
         tracing::info!(listen = ?local, upstreams = ?upstreams, "DNS forwarder started");
 
         let cache = DnsCache::default();
         let registry = self.registry.clone();
+        // M11: merge inline TOML lists with file-based lists (platform-aware via HAL).
+        let (block_set, allow_set) = balansir_common::dns_log::load_filter_sets_auto(
+            &self.config.blocklist,
+            &self.config.allowlist,
+        );
         let filter = DnsFilterSets {
-            block: std::sync::Arc::new(
-                self.config
-                    .blocklist
-                    .iter()
-                    .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
-                    .filter(|d| !d.is_empty())
-                    .collect(),
-            ),
-            allow: std::sync::Arc::new(
-                self.config
-                    .allowlist
-                    .iter()
-                    .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
-                    .filter(|d| !d.is_empty())
-                    .collect(),
-            ),
+            block: std::sync::Arc::new(block_set),
+            allow: std::sync::Arc::new(allow_set),
         };
         let task = tokio::spawn(forward_loop(
             socket,
@@ -598,6 +691,7 @@ impl ComponentDriver for DnsForwarderDriver {
             registry,
             filter,
             self.vpn_proxy.clone(),
+            self.query_log.clone(),
         ));
 
         self.task = Some(task);
@@ -634,14 +728,16 @@ impl ComponentDriver for DnsForwarderDriver {
                 return HealthStatus::Unhealthy { reason: 2 };
             }
         }
-        // UDP listener check (`-u`, not `-t`).
+        // UDP listener check (`-u`, not `-t`). Async so the probe never blocks
+        // the single-threaded runtime while `ss` runs.
         let port = self
             .local
             .map(|a| a.port())
             .unwrap_or(self.config.listen.port());
-        let output = std::process::Command::new(ss_bin())
+        let output = tokio::process::Command::new(ss_bin())
             .args(["-ulnp", &format!("sport = :{port}")])
-            .output();
+            .output()
+            .await;
         match output {
             Ok(out)
                 if out.status.success()
@@ -665,6 +761,55 @@ impl Drop for DnsForwarderDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C1: truncated SOCKS5 address replies must error, never index-panic.
+    /// The IPv4 form needs 7 bytes and the IPv6 form 19; the historical guards
+    /// were one short, so a truncated Xray reply panicked the DNS task.
+    #[test]
+    fn parse_socks5_addr_rejects_truncated_input() {
+        // Empty / unknown ATYP.
+        assert!(parse_socks5_addr(&[]).is_err());
+        assert!(parse_socks5_addr(&[0x09, 0, 0, 0, 0, 0, 0, 0]).is_err());
+
+        // IPv4: 6 bytes pass the old guard but bytes[6] does not exist.
+        assert!(parse_socks5_addr(&[0x01, 127, 0, 0, 1, 0]).is_err());
+        // 7 bytes is the first complete IPv4 form.
+        assert_eq!(
+            parse_socks5_addr(&[0x01, 127, 0, 0, 1, 0x1f, 0x90]).unwrap(),
+            "127.0.0.1:8080".parse().unwrap()
+        );
+
+        // IPv6: 18 bytes pass the old guard but bytes[19] does not exist.
+        let mut short_v6 = vec![0x04];
+        short_v6.extend_from_slice(&[0u8; 17]); // ATYP + 17 = 18 bytes
+        assert!(parse_socks5_addr(&short_v6).is_err());
+        // 19 bytes is the first complete IPv6 form.
+        let mut v6 = vec![0x04];
+        v6.extend_from_slice(&[0u8; 16]);
+        v6.extend_from_slice(&53u16.to_be_bytes());
+        assert_eq!(parse_socks5_addr(&v6).unwrap(), "[::]:53".parse().unwrap());
+    }
+
+    /// H1: filling the cache evicts the oldest quarter, not the whole cache.
+    #[test]
+    fn cache_eviction_keeps_most_entries() {
+        let cache = DnsCache::default();
+        let cap = 100usize;
+        for i in 0..cap {
+            // Distinct expiries so the "oldest quarter" is well-defined.
+            std::thread::sleep(std::time::Duration::from_micros(20));
+            cache.put(vec![i as u8], vec![i as u8], cap);
+        }
+        assert_eq!(cache.0.lock().unwrap().len(), cap);
+
+        cache.put(vec![255], vec![255], cap);
+        let len = cache.0.lock().unwrap().len();
+        assert!(len < cap, "an insert at capacity must evict: {len}");
+        assert!(
+            len > 1,
+            "must not clear the whole cache (the old bug): {len}"
+        );
+    }
 
     fn mock_upstream(count: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> SocketAddr {
         let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -807,7 +952,7 @@ mod tests {
         // making the observation visible to the flow compiler / B4 observer.
         let addr = std::sync::Arc::new(std::sync::Mutex::new(None::<SocketAddr>));
         let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        *addr.lock().unwrap() = Some(listener.local_addr().unwrap());
+        *addr.lock().unwrap_or_else(|e| e.into_inner()) = Some(listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -832,7 +977,7 @@ mod tests {
             DriverId::DnsForwarder,
             DnsForwarderConfig {
                 listen: "127.0.0.1:0".parse().unwrap(),
-                upstreams: vec![addr.lock().unwrap().unwrap()],
+                upstreams: vec![addr.lock().unwrap_or_else(|e| e.into_inner()).unwrap()],
                 cache_size: 0, // force an upstream round-trip every query
                 ..DnsForwarderConfig::default()
             },
@@ -1039,5 +1184,29 @@ mod tests {
         assert_eq!(driver.id(), DriverId::DnsForwarder);
         assert_eq!(driver.name(), "DNS Forwarder");
         assert!(driver.capabilities().contains(Capabilities::DNS));
+    }
+
+    #[test]
+    fn dns_qtype_parses_all_common_types() {
+        // Helper to build a minimal query with a given qtype
+        fn query_with_qtype(qtype: u16) -> Vec<u8> {
+            let mut q = vec![0u8; 12];
+            // QNAME: "a" + root
+            q.extend_from_slice(&[1, b'a', 0]);
+            q.extend_from_slice(&qtype.to_be_bytes());
+            q.extend_from_slice(&1u16.to_be_bytes()); // IN
+            q
+        }
+        assert_eq!(super::dns_qtype_str(&query_with_qtype(1)), "A");
+        assert_eq!(super::dns_qtype_str(&query_with_qtype(28)), "AAAA");
+        assert_eq!(super::dns_qtype_str(&query_with_qtype(15)), "MX");
+        assert_eq!(super::dns_qtype_str(&query_with_qtype(16)), "TXT");
+        assert_eq!(super::dns_qtype_str(&query_with_qtype(999)), "TYPE999");
+        // Truncated / empty -> UNKNOWN
+        assert_eq!(super::dns_qtype_str(&[]), "UNKNOWN");
+        assert_eq!(super::dns_qtype_str(&[0u8; 12]), "UNKNOWN");
+        // Real query from obs_query() helper (A record for obs.example.com)
+        let real = obs_query();
+        assert_eq!(super::dns_qtype_str(&real), "A");
     }
 }

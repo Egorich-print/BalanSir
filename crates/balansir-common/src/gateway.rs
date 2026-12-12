@@ -67,8 +67,11 @@ fn parse_cidr(cidr: &str) -> Result<std::net::IpAddr, String> {
         .map_err(|_| format!("invalid CIDR: {cidr:?}"))
 }
 
-/// Default management ports allowed from LAN to the RPi itself.
-pub const DEFAULT_MGMT_PORTS: &[u16] = &[22, 53, 8080, 9090];
+/// Default management ports allowed from LAN to the router itself.
+///
+/// 22 = SSH, 53 = DNS, 8080 = API/WebUI + metrics. (9090 was removed: nothing
+/// ever listened there — metrics are served on the API port under `/metrics`.)
+pub const DEFAULT_MGMT_PORTS: &[u16] = &[22, 53, 8080];
 
 /// A gateway datapath operation (`MsgType::GatewayOp`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +111,11 @@ pub struct GatewayStatus {
     pub lan_subnet: Option<String>,
     /// Whether `net.ipv4.ip_forward` is currently `1`.
     pub ip_forward_enabled: bool,
+    /// Whether `net.ipv6.conf.all.forwarding` is currently `1`. `false` also
+    /// when the kernel has no IPv6 stack (the knob is absent) — the gateway
+    /// applies IPv6 forwarding best-effort so a kernel without IPv6 never
+    /// blocks the IPv4 datapath.
+    pub ipv6_forward_enabled: bool,
     /// Management firewall rules applied (LAN→RPi allow set).
     pub mgmt_ports: Vec<u16>,
     /// Whether management firewall blocks non-LAN input.

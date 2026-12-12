@@ -14,7 +14,6 @@
 
 use crate::nfq::*;
 use std::io;
-use std::os::unix::io::AsRawFd;
 
 /// A packet received from the kernel queue.
 #[derive(Debug, Clone)]
@@ -179,10 +178,6 @@ impl NfQueue {
     /// Build a netlink message: `nfgenmsg` header + attributes.
     fn netlink_msg(&self, msg_type: u8, attrs: Vec<u8>, queue_num: u16) -> Vec<u8> {
         build_netlink_msg(msg_type, attrs, queue_num)
-    }
-
-    fn send(&self, buf: &[u8]) -> io::Result<()> {
-        self.sock.send(buf, 0).map(|_| ())
     }
 
     /// Blocking receive of one message; returns the parsed packet.

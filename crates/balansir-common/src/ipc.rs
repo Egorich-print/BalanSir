@@ -6,6 +6,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 pub const MAX_PAYLOAD_SIZE: usize = 65536;
+
+/// Default ceiling on how long `IpcConnection::request` waits for a matching
+/// response before returning `Error::Timeout`.
+const DEFAULT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Default ceiling on ignored (mismatched-correlation) responses before a
+/// request is abandoned as an IPC violation.
+const MAX_MISMATCHED_RESPONSES: usize = 64;
 // Default: root (operator CLI / privileged diagnostics) and UID 1500 (the
 // unprivileged daemon account, ADR-030). Both daemon and executor accept
 // these peers out of the box; an operator can override via BALANSIR_ALLOWED_UIDS.
@@ -310,16 +318,43 @@ impl IpcConnection {
     }
 
     pub async fn request(&mut self, msg_type: MsgType, payload: Vec<u8>) -> Result<IpcMessage> {
+        self.request_with_limits(
+            msg_type,
+            payload,
+            DEFAULT_REQUEST_TIMEOUT,
+            MAX_MISMATCHED_RESPONSES,
+        )
+        .await
+    }
+
+    /// `request` with explicit limits (test seam). A buggy or hostile peer must
+    /// not spin the wait loop forever: cap both the total wait and the number
+    /// of ignored mismatched responses.
+    async fn request_with_limits(
+        &mut self,
+        msg_type: MsgType,
+        payload: Vec<u8>,
+        timeout: std::time::Duration,
+        max_mismatches: usize,
+    ) -> Result<IpcMessage> {
         let correlation_id = self.next_correlation_id();
         let msg = IpcMessage::new(msg_type, correlation_id, payload);
         self.send(&msg).await?;
 
+        let mut mismatches = 0usize;
         loop {
-            let response = self.recv().await?;
+            let response = tokio::time::timeout(timeout, self.recv())
+                .await
+                .map_err(|_| Error::Timeout)??;
             if response.correlation_id == correlation_id {
                 return Ok(response);
             }
-            // Ignore responses with different correlation IDs
+            mismatches += 1;
+            if mismatches >= max_mismatches {
+                return Err(Error::IpcViolation(format!(
+                    "no response for correlation id {correlation_id} after {mismatches} mismatched frames"
+                )));
+            }
         }
     }
 }
@@ -350,5 +385,73 @@ mod tests {
         let received = conn_b.recv().await.unwrap();
         assert_eq!(received.correlation_id, 1);
         assert_eq!(received.msg_type, MsgType::ResponseOk);
+    }
+
+    /// M13: a silent peer must surface as a timeout, never an infinite wait.
+    #[tokio::test]
+    async fn request_times_out_when_peer_is_silent() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let mut client = IpcConnection::new(a);
+
+        let err = client
+            .request_with_limits(
+                MsgType::HealthCheck,
+                Vec::new(),
+                std::time::Duration::from_millis(30),
+                64,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Timeout), "got {err:?}");
+    }
+
+    /// M13: a peer that only sends mismatched frames is bounded, not looped on.
+    #[tokio::test]
+    async fn request_bounds_mismatched_responses() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut client = IpcConnection::new(a);
+        let mut peer = IpcConnection::new(b);
+
+        let peer_task = tokio::spawn(async move {
+            // Read the request, then reply with the wrong correlation id.
+            let _ = peer.recv().await;
+            for _ in 0..4 {
+                peer.send(&IpcMessage::response_ok(9999)).await.unwrap();
+            }
+        });
+
+        let err = client
+            .request_with_limits(
+                MsgType::HealthCheck,
+                Vec::new(),
+                std::time::Duration::from_secs(5),
+                3,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::IpcViolation(_)), "got {err:?}");
+        peer_task.await.unwrap();
+    }
+
+    /// M13: a matching response still resolves normally.
+    #[tokio::test]
+    async fn request_returns_matching_response() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut client = IpcConnection::new(a);
+        let mut peer = IpcConnection::new(b);
+
+        let peer_task = tokio::spawn(async move {
+            let req = peer.recv().await.unwrap();
+            peer.send(&IpcMessage::response_ok(req.correlation_id))
+                .await
+                .unwrap();
+        });
+
+        let resp = client
+            .request(MsgType::HealthCheck, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(resp.msg_type, MsgType::ResponseOk);
+        peer_task.await.unwrap();
     }
 }

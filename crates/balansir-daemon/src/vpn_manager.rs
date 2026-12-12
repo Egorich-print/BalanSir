@@ -34,6 +34,11 @@ use tokio::sync::RwLock;
 
 use crate::xray::{XrayConfig, XrayReality, XraySecurity, XrayTls, XrayTransport};
 
+/// First routing table handed to VPN egresses (multi-VPN, M12). The pool skips
+/// kernel-reserved tables (0/253/254/255) and assigns one per profile, so a
+/// per-domain `route_table` rule can select a specific egress.
+pub const VPN_EGRESS_TABLE_BASE: u32 = 100;
+
 /// Convert a validated pool profile into an Xray outbound config.
 ///
 /// The pool is the source of truth for *what* to run; this bridge materializes
@@ -348,6 +353,11 @@ pub struct VpnManager {
     handle: VpnManagerHandle,
     consumer: Arc<dyn XrayConsumer>,
     probe: Arc<dyn ProfileProbe>,
+    /// Per-profile probe observations with explicit health levels
+    /// (M9 G2): L1 reachability, L2 handshake, and the reason line are
+    /// kept separately instead of collapsing everything into
+    /// healthy/unreachable.
+    probe_ledger: RwLock<crate::vpn_health::ProbeLedger>,
     last_error: RwLock<Option<String>>,
     last_refresh_reason: RwLock<Option<String>>,
 }
@@ -391,6 +401,7 @@ impl VpnManager {
             },
             consumer,
             probe,
+            probe_ledger: RwLock::new(crate::vpn_health::ProbeLedger::new()),
             last_error: RwLock::new(None),
             last_refresh_reason: RwLock::new(None),
         })
@@ -401,10 +412,9 @@ impl VpnManager {
     }
 
     fn now_ms(&self) -> i64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0)
+        // Monotonic: pool dwell/cooldowns are deltas and must survive the
+        // Pi's missing RTC (boots at 0) and later NTP steps.
+        balansir_common::time::monotonic_now_ms()
     }
 
     /// Fetch + validate + atomically replace the pool. Never empties the
@@ -463,7 +473,14 @@ impl VpnManager {
         }
         let n = {
             let mut pool = self.pool.write().await;
-            pool.atomic_replace(result.profiles, now_ms)?
+            let n = pool.atomic_replace(result.profiles, now_ms)?;
+            // M12 multi-VPN: give each egress a distinct policy-routing table so
+            // per-domain `route_table` policy can target a specific profile
+            // (the assignment is surfaced in the pool snapshot).
+            if let Err(e) = pool.assign_egress_tables(VPN_EGRESS_TABLE_BASE) {
+                tracing::warn!("egress table assignment failed: {e}");
+            }
+            n
         };
         *self.last_error.write().await = None;
         *self.last_refresh_reason.write().await = Some(format!(
@@ -630,15 +647,19 @@ impl VpnManager {
     /// serialize N×timeout inside the loop — RPi 3B+ friendly, mirrors the
     /// Xray manager's `probe_latencies`).
     ///
-    /// Honesty rule: a profile is healthy only because a real probe said so.
-    /// A probe error maps to `PathSample::failure()` — never to a fake
-    /// success — so a dead endpoint is excluded from selection and enters
-    /// cooldown instead of silently keeping 100% of the traffic.
+    /// Honesty rule (M9 G2): a profile is healthy only because a real probe
+    /// said so, and the health LEVELS are kept apart — L1 (TCP reachable) is
+    /// not L2 (handshake works), and neither is proxy usability. Only states
+    /// that PROVE an endpoint unusable feed `PathSample::failure()`;
+    /// suspect-but-unproven L2 outcomes accumulate in the probe ledger and go
+    /// fatal after [`crate::vpn_health::FATAL_BAD_STREAK`] consecutive bad
+    /// cycles. A single failed handshake never kills a working profile.
     async fn health_cycle(&self, now_ms: i64) {
         // Snapshot (id, server, port, sni) for each profile.
         let endpoints: Vec<(String, String, u16, Option<String>)> = {
             let pool = self.pool.read().await;
-            pool.profiles()
+            let mut v: Vec<_> = pool
+                .profiles()
                 .iter()
                 .map(|p| {
                     (
@@ -648,56 +669,107 @@ impl VpnManager {
                         p.profile.sni.clone(),
                     )
                 })
-                .collect()
+                .collect();
+            v.sort();
+            v
         };
+        self.probe_ledger.write().await.retain_ids(
+            &endpoints
+                .iter()
+                .map(|(id, ..)| id.clone())
+                .collect::<Vec<_>>(),
+        );
 
         let mut probes = Vec::with_capacity(endpoints.len());
         for (id, server, port, sni) in endpoints {
             let probe = Arc::clone(&self.probe);
             probes.push(tokio::spawn(async move {
+                let start = std::time::Instant::now();
                 let sample = probe.probe(&server, port).await;
+                let latency = if sample.reachable {
+                    Some(start.elapsed().as_millis() as f64)
+                } else {
+                    None
+                };
 
-                // L2 gate: if L1 succeeded and the endpoint was Unknown
-                // (first time seeing it), verify with a protocol-aware probe
-                // before allowing the health tracker to consider it alive.
-                if sample.reachable && sni.is_some() {
-                    let l2 = crate::l2_probe::l2_tls_probe(
-                        &server,
-                        port,
-                        sni.as_deref().unwrap_or(&server),
-                        std::time::Duration::from_secs(5),
-                    )
-                    .await;
-                    match l2 {
-                        crate::l2_probe::L2Result::Alive => {
-                            // Protocol-alive: keep the positive L1 sample.
-                        }
-                        other => {
-                            tracing::debug!(
-                                server,
-                                port,
-                                result = ?other,
-                                "L2 probe failed; marking unreachable"
-                            );
-                            return (id, PathSample::failure());
-                        }
-                    }
+                // L1 failed → proven unreachable.
+                if !sample.reachable {
+                    return (
+                        id,
+                        crate::vpn_health::ProbeHealth::Unreachable,
+                        None,
+                        PathSample::failure(),
+                    );
                 }
 
-                (id, sample)
+                // L1 ok + no SNI to probe with → TCP reachability is all we
+                // can honestly claim; the pool gets the real L1 sample.
+                let Some(sni) = sni else {
+                    return (
+                        id,
+                        crate::vpn_health::ProbeHealth::TcpReachable,
+                        latency,
+                        sample,
+                    );
+                };
+
+                // L2 gate: verify the endpoint actually speaks the protocol.
+                // Retries cover transient loss only; definitive answers
+                // (EOF/RST/alert/hello) come back as-is.
+                let l2 = crate::l2_probe::l2_tls_probe_retry(
+                    &server,
+                    port,
+                    &sni,
+                    std::time::Duration::from_secs(5),
+                    2,
+                )
+                .await;
+                let verdict = crate::vpn_health::ProbeHealth::from_l2(&l2);
+                let sample = match &verdict {
+                    crate::vpn_health::ProbeHealth::Healthy => sample,
+                    other if other.feeds_failure() => PathSample::failure(),
+                    // Suspect-but-unproven (timeout / active rejection):
+                    // keep the positive L1 sample this cycle; the ledger
+                    // escalates only on consecutive bad cycles.
+                    _ => sample,
+                };
+                (id, verdict, None, sample)
             }));
         }
 
         for probe in probes {
-            match probe.await {
-                Ok((id, sample)) => {
-                    let mut pool = self.pool.write().await;
-                    pool.observe_health(&id, sample, now_ms);
-                }
-                Err(e) => {
-                    tracing::warn!("VPN pool health probe task failed: {e}");
-                }
-            }
+            let Ok((id, verdict, latency, sample)) = probe.await else {
+                tracing::warn!("VPN pool health probe task failed");
+                continue;
+            };
+            // Escalate accumulated suspect streaks to a failure sample.
+            let escalated = {
+                let mut ledger = self.probe_ledger.write().await;
+                ledger.observe(
+                    &id,
+                    crate::vpn_health::ProbeRecord::new(verdict.clone(), now_ms, latency),
+                );
+                let rec = ledger.get(&id);
+                rec.is_some_and(|rec| {
+                    rec.bad_streak_fatal(crate::vpn_health::FATAL_BAD_STREAK)
+                        && !verdict.feeds_failure()
+                })
+            };
+            let fed_sample = if escalated {
+                PathSample::failure()
+            } else {
+                sample
+            };
+            tracing::debug!(
+                profile = %id,
+                level = verdict.level(),
+                verdict = verdict.label(),
+                reason = %verdict.reason(),
+                escalated,
+                "VPN probe result"
+            );
+            let mut pool = self.pool.write().await;
+            pool.observe_health(&id, fed_sample, now_ms);
         }
     }
 
@@ -712,6 +784,25 @@ impl VpnManager {
                 snap.last_rotation_reason,
             )
         };
+        // M9 G2 diagnostics: attach the last probe observation per profile.
+        let ledger = self.probe_ledger.read().await;
+        let probe_details: Vec<balansir_common::subsystems::VpnProbeDetail> = profiles
+            .iter()
+            .filter_map(|p| {
+                ledger
+                    .get(&p.profile_id)
+                    .map(|rec| balansir_common::subsystems::VpnProbeDetail {
+                        profile_id: p.profile_id.clone(),
+                        level: rec.health.level().to_string(),
+                        verdict: rec.health.label().to_string(),
+                        reason: rec.health.reason(),
+                        at_ms: rec.at_ms,
+                        consecutive_bad: rec.consecutive_bad,
+                    })
+            })
+            .collect();
+        drop(ledger);
+
         let err = self.last_error.read().await.clone();
         let reason = self.last_refresh_reason.read().await.clone();
         let paused = self.handle.is_paused();
@@ -725,6 +816,7 @@ impl VpnManager {
             last_refresh_reason: reason,
             last_error: err,
             updated_ms: now_ms,
+            probe_details,
         };
         self.snapshot
             .update(move |s| {
@@ -734,64 +826,28 @@ impl VpnManager {
     }
 }
 
-/// Fetch a plain-text subscription (HTTP/HTTPS), bounded size.
-/// Path to the manual VPN profiles file (persisted across flashes).
-pub const MANUAL_PROFILES_PATH: &str = "/persistent/balansir/manual-vpn.txt";
-
-/// Read manual VLESS URIs from the persistent store. Returns empty string
-/// when the file doesn't exist (fresh install / no manual profiles).
-pub fn read_manual_profiles() -> String {
-    std::fs::read_to_string(MANUAL_PROFILES_PATH).unwrap_or_default()
+pub fn manual_profiles_path() -> std::path::PathBuf {
+    balansir_vpn::manual_profiles_path()
 }
 
-/// Append a VLESS URI to the manual profiles file. Dedup by exact line match.
+/// Read manual VLESS URIs from the persistent store. Platform-aware (HAL) —
+///
+/// respects `BALANSIR_PERSISTENT_DIR` and board defaults so containers/QEMU
+/// virt use their own writable area.
+pub fn read_manual_profiles() -> String {
+    balansir_vpn::read_manual_profiles()
+}
+
+/// Append a VLESS URI to the manual profiles file. Platform-aware.
 pub fn append_manual_profile(uri: &str) -> Result<(), String> {
-    let uri = uri.trim();
-    if !uri.starts_with("vless://") {
-        return Err("only vless:// URIs are supported".into());
-    }
-    if let Some(parent) = std::path::Path::new(MANUAL_PROFILES_PATH).parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    }
-    // Dedup: don't append if the same URI already exists.
-    let existing = read_manual_profiles();
-    if existing.lines().any(|l| l.trim() == uri) {
-        return Ok(()); // already present, idempotent
-    }
-    use std::io::Write;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(MANUAL_PROFILES_PATH)
-        .map_err(|e| format!("open {MANUAL_PROFILES_PATH}: {e}"))?;
-    writeln!(f, "{uri}").map_err(|e| format!("write {MANUAL_PROFILES_PATH}: {e}"))?;
-    Ok(())
+    balansir_vpn::append_manual_profile(uri)
 }
 
 /// Remove a VLESS URI from the manual profiles file by profile_id prefix.
+/// Platform-aware (delegates to `balansir_vpn`).
 pub fn remove_manual_profile(profile_id_prefix: &str) -> Result<bool, String> {
-    let existing = read_manual_profiles();
-    if existing.is_empty() {
-        return Ok(false);
-    }
-    let lines: Vec<&str> = existing
-        .lines()
-        .filter(|l| {
-            // Match by parsing the URI and computing a content-hash-like check.
-            // Simpler: check if the line contains the profile_id prefix as a substring.
-            !l.contains(profile_id_prefix)
-        })
-        .collect();
-    let removed = lines.len() < existing.lines().count();
-    if removed {
-        if let Some(parent) = std::path::Path::new(MANUAL_PROFILES_PATH).parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-        }
-        std::fs::write(MANUAL_PROFILES_PATH, lines.join("\n") + "\n")
-            .map_err(|e| format!("write {MANUAL_PROFILES_PATH}: {e}"))?;
-    }
-    Ok(removed)
+    // balansir_vpn::remove_manual_profile does substring match as well.
+    balansir_vpn::remove_manual_profile(profile_id_prefix)
 }
 
 async fn fetch_subscription(url: &str) -> Result<String, String> {
@@ -810,7 +866,13 @@ async fn reqwest_lite(url: &str) -> Result<String, String> {
     // surfaces failures; args are fixed (no user input reaches a shell).
     let url = url.to_string();
     let out = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("curl")
+        // Resolve via the HAL (`resolve_bin`) like every other mechanism — a
+        // PATH lookup would silently miss `curl` in a hardened/systemd unit
+        // and give an opaque "spawn failed" instead of a clear message.
+        let bin = balansir_common::paths::resolve_bin("curl").ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "curl binary not found")
+        })?;
+        std::process::Command::new(bin)
             .args([
                 "--silent",
                 "--show-error",
@@ -843,7 +905,10 @@ mod tests {
 
     impl XrayConsumer for RecordingConsumer {
         fn apply_selected(&self, profile: Option<&VpnProfile>) {
-            self.0.lock().unwrap().push(profile.map(|p| p.endpoint()));
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(profile.map(|p| p.endpoint()));
         }
     }
 
@@ -921,7 +986,7 @@ vless://194302fe-9c53-4203-b17e-c0b30a4d79b6@b.example.com:443?security=none&typ
         .expect("manager");
         manager.refresh(1_700_000_000_000).await.expect("refresh");
         manager.selection_cycle(1_700_000_000_000).await;
-        let recorded = consumer.0.lock().unwrap();
+        let recorded = consumer.0.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(recorded.len(), 1, "one selection applied");
         assert!(
             recorded[0].is_some(),
@@ -965,7 +1030,7 @@ vless://194302fe-9c53-4203-b17e-c0b30a4d79b6@b.example.com:443?security=none&typ
             .await
             .observe_health(&id, PathSample::failure(), 1_700_000_000_000);
         manager.selection_cycle(1_700_000_000_000).await;
-        let recorded = consumer.0.lock().unwrap();
+        let recorded = consumer.0.lock().unwrap_or_else(|e| e.into_inner());
         let last = recorded.last().unwrap();
         assert!(
             last.is_none(),
@@ -1000,7 +1065,13 @@ vless://194302fe-9c53-4203-b17e-c0b30a4d79b6@b.example.com:443?security=none&typ
             _port: u16,
         ) -> Pin<Box<dyn Future<Output = PathSample> + Send + 'a>> {
             Box::pin(async move {
-                match self.reachable.lock().unwrap().get(server).copied() {
+                match self
+                    .reachable
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(server)
+                    .copied()
+                {
                     Some(true) => PathSample {
                         latency_ms: Some(50.0),
                         loss_pct: None,
@@ -1049,7 +1120,13 @@ vless://194302fe-9c53-4203-b17e-c0b30a4d79b6@b.example.com:443?security=none&typ
 
         // Initial selection: both unknown/healthy → some profile active.
         manager.selection_cycle(T0).await;
-        assert!(consumer.0.lock().unwrap().last().unwrap().is_some());
+        assert!(consumer
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last()
+            .unwrap()
+            .is_some());
 
         // Real probes: A fails. enter_degraded=2 → two cycles.
         manager.health_cycle(T0 + 1_000).await;
@@ -1079,7 +1156,7 @@ vless://194302fe-9c53-4203-b17e-c0b30a4d79b6@b.example.com:443?security=none&typ
 
         // Selection must now avoid A and land on B.
         manager.selection_cycle(T0 + 3_000).await;
-        let recorded = consumer.0.lock().unwrap();
+        let recorded = consumer.0.lock().unwrap_or_else(|e| e.into_inner());
         let last = recorded.last().unwrap().as_ref().unwrap();
         assert!(
             last.starts_with("b.example.com:"),
@@ -1177,7 +1254,7 @@ vless://194302fe-9c53-4203-b17e-c0b30a4d79b6@b.example.com:443?security=none&typ
         manager.health_cycle(T0).await;
         manager.health_cycle(T0 + 1_000).await;
         manager.selection_cycle(T0 + 2_000).await;
-        let recorded = consumer.0.lock().unwrap();
+        let recorded = consumer.0.lock().unwrap_or_else(|e| e.into_inner());
         assert!(
             recorded.last().unwrap().is_none(),
             "all profiles failing real probes → proxy stopped (no silent success)"
@@ -1246,7 +1323,7 @@ vless://194302fe-9c53-4203-b17e-c0b30a4d79b6@b.example.com:443?security=none&typ
         }
 
         manager.selection_cycle(T0 + 2_000).await;
-        let recorded = consumer.0.lock().unwrap();
+        let recorded = consumer.0.lock().unwrap_or_else(|e| e.into_inner());
         let last = recorded.last().unwrap().as_ref().unwrap();
         assert!(
             last.starts_with("b.example.com:"),
@@ -1259,7 +1336,9 @@ vless://194302fe-9c53-4203-b17e-c0b30a4d79b6@b.example.com:443?security=none&typ
         let seen = Arc::new(Mutex::new(Vec::new()));
         let c = seen.clone();
         let consumer = PoolXrayConsumer::new(move |p: Option<&VpnProfile>| {
-            c.lock().unwrap().push(p.map(|x| x.endpoint()));
+            c.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(p.map(|x| x.endpoint()));
         });
         let profile = VpnProfile {
             profile_id: "abc123".into(),
@@ -1282,7 +1361,7 @@ vless://194302fe-9c53-4203-b17e-c0b30a4d79b6@b.example.com:443?security=none&typ
         consumer.apply_selected(Some(&profile));
         consumer.apply_selected(None);
         assert_eq!(
-            *seen.lock().unwrap(),
+            *seen.lock().unwrap_or_else(|e| e.into_inner()),
             vec![Some("s.example.com:443".to_string()), None]
         );
     }
@@ -1296,6 +1375,109 @@ vless://194302fe-9c53-4203-b17e-c0b30a4d79b6@b.example.com:443?security=none&typ
             endpoint_addr("[2001:db8::1]", 443),
             "[2001:db8::1]:443",
             "already-bracketed IPv6 must not be double-bracketed"
+        );
+    }
+
+    /// M9 G2 end-to-end honesty: with REAL local mock endpoints, the L2 gate
+    /// keeps a protocol-alive profile selectable while an endpoint that
+    /// closes on ClientHello (broken Reality signature) is excluded.
+    #[tokio::test]
+    async fn manager_excludes_closed_endpoint_but_keeps_healthy_one() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_mock(answer_hello: bool) -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = vec![0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    if answer_hello {
+                        let sh: &[u8] = &[0x16, 0x03, 0x03, 0x00, 0x2a, 0x02];
+                        let _ = s.write_all(sh).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    }
+                    // else: drop immediately → EOF (broken Reality signature).
+                }
+            });
+            port
+        }
+
+        let healthy_port = spawn_mock(true).await;
+        let dead_port = spawn_mock(false).await;
+
+        let cfg: VpnToml = toml::from_str(&format!(
+            r#"
+local_source = '''
+vless://11111111-9c53-4203-b17e-c0b30a4d79b6@127.0.0.1:{healthy_port}?security=tls&sni=good.example.com&type=tcp#Good
+vless://22222222-9c53-4203-b17e-c0b30a4d79b6@127.0.0.1:{dead_port}?security=tls&sni=bad.example.com&type=tcp#Bad
+'''
+"#
+        ))
+        .expect("valid toml");
+
+        let manager = VpnManager::new(
+            cfg,
+            SharedSubsystemSnapshot::new(),
+            tokio::sync::broadcast::channel(16).0,
+            Arc::new(NoopXrayConsumer),
+        )
+        .expect("manager");
+
+        let t0 = 1_700_000_000_000i64;
+        manager.refresh(t0).await.expect("refresh");
+        manager.health_cycle(t0).await;
+
+        {
+            let pool = manager.pool.read().await;
+            let good = pool
+                .profiles()
+                .iter()
+                .find(|p| p.profile.label == "Good")
+                .unwrap();
+            let bad = pool
+                .profiles()
+                .iter()
+                .find(|p| p.profile.label == "Bad")
+                .unwrap();
+            assert_ne!(
+                good.health.state,
+                balansir_vpn::profile::ProfileState::Failed,
+                "protocol-alive mock must not be marked failed"
+            );
+            assert!(
+                matches!(
+                    bad.health.state,
+                    balansir_vpn::profile::ProfileState::Failed
+                        | balansir_vpn::profile::ProfileState::Cooldown
+                ),
+                "endpoint closing on ClientHello must be excluded, got {:?}",
+                bad.health.state
+            );
+        }
+
+        // Selection must land on the healthy profile, never the dead one.
+        manager.selection_cycle(t0 + 1_000).await;
+        let (active, good_id) = {
+            let pool = manager.pool.read().await;
+            (
+                pool.active().unwrap().to_string(),
+                pool.profiles()
+                    .iter()
+                    .find(|p| p.profile.label == "Good")
+                    .unwrap()
+                    .profile
+                    .profile_id
+                    .clone(),
+            )
+        };
+        assert_eq!(
+            active, good_id,
+            "selection must pick the protocol-alive endpoint"
         );
     }
 }

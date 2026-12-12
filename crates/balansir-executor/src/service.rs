@@ -69,15 +69,15 @@ impl ExecutorServices {
 }
 
 /// A concrete privileged mechanism: nftables-backed rule execution plus the
-/// policy-routing (`ip rule`) capability (M3.7, ADR-014).
+/// policy-routing (`ip rule`) capability (M3.7/M12, ADR-014).
 ///
 /// Maps `ActionRequest` -> `NftRuleSpec` for the supported verdicts and
 /// mark actions, executing against `NftablesBackend`. `Mark` sets a real
-/// fwmark (`meta mark set N`). `Route`/`Forward`/other actions have no fwmark
-/// binding in the current `ActionRequest` contract and are honestly reported
-/// as `Unsupported`; the `IpRuleBackend` capability (module `iprule`) is
-/// implemented and unit-tested so fwmark+ip-rule is ready to wire when the
-/// daemon contract can express a mark↔table pair.
+/// fwmark (`meta mark set N`). `Route { table }` sets the fwmark *and*
+/// installs `ip rule fwmark <table> lookup <table>` so the classified flow is
+/// policy-routed through that table — the mechanism behind per-domain /
+/// per-egress routing. `Forward`/other actions have no nft verdict in the
+/// current `ActionRequest` contract and are honestly reported as `Unsupported`.
 ///
 /// Installed rules are tracked by `policy_id -> semantic fingerprint` so
 /// `RemoveRule` can resolve the nft handle and delete precisely (never a
@@ -86,6 +86,13 @@ impl ExecutorServices {
 pub struct NftablesExecutor {
     backend: crate::nftables::NftablesBackend,
     installed: Mutex<HashMap<u32, u64>>,
+    /// `policy_id -> (fwmark, table)` for rules that installed an `ip rule`
+    /// (i.e. `Action::Route`). Kept beside `installed` so `remove_rule`/`flush`
+    /// tear down the policy-routing entry as well as the nft rule.
+    routes: Mutex<HashMap<u32, (u32, u32)>>,
+    /// Policy-routing mechanism. Defaults to record-only; the daemon wires the
+    /// real `ip` CLI backend at startup.
+    iprule: Box<dyn crate::iprule::IpRuleBackend>,
     /// Applied per-path MTU state (P7.2, ADR-026). The executor owns it and
     /// reports it so the daemon can reconcile; the daemon decides what *should*
     /// be applied.
@@ -97,10 +104,19 @@ impl NftablesExecutor {
         Self {
             backend,
             installed: Mutex::new(HashMap::new()),
+            routes: Mutex::new(HashMap::new()),
+            iprule: Box::new(crate::iprule::RecordOnlyIpRuleBackend::new()),
             path_mtu: crate::path_mtu::PathMtuStore::new(Box::new(
                 crate::path_mtu::RouteMtuApplier,
             )),
         }
+    }
+
+    /// Wire the real policy-routing backend (`ip rule`). Without this the
+    /// executor records route intents but does not touch the kernel.
+    pub fn with_iprule(mut self, iprule: Box<dyn crate::iprule::IpRuleBackend>) -> Self {
+        self.iprule = iprule;
+        self
     }
 
     fn fingerprint_of(&self, policy_id: u32) -> Option<u64> {
@@ -123,6 +139,66 @@ impl NftablesExecutor {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&policy_id);
+    }
+
+    /// Apply an `Action::Route { table }`: classify the flow with a fwmark
+    /// (`meta mark set <table>`) and install `ip rule fwmark <table> lookup
+    /// <table>`. The fwmark is derived from the table id so the single-action
+    /// `ActionRequest` contract can express the mark↔table pair.
+    async fn execute_route(
+        &self,
+        policy_id: u32,
+        request: &ActionRequest,
+        fingerprint: u64,
+        table: u32,
+    ) -> ActionResult {
+        if let Err(e) = crate::iprule::validate_rule(table, table) {
+            return ActionResult::Failed {
+                error: balansir_common::ActionError::InvalidArgument,
+                message: Some(e),
+            };
+        }
+
+        let spec = to_mark_spec(request, table);
+
+        // Replacement under the same id: drop any prior nft rule first so a
+        // changed rule never leaves a stale kernel rule behind.
+        if self.fingerprint_of(policy_id).is_some() {
+            if let Err(e) = self
+                .backend
+                .remove_rule_by_comment(&rule_comment(policy_id))
+            {
+                return ActionResult::Failed {
+                    error: balansir_common::ActionError::KernelError(0),
+                    message: Some(format!("replace: {e}")),
+                };
+            }
+        }
+
+        if let Err(e) = self.backend.add_rule(&spec) {
+            return ActionResult::Failed {
+                error: balansir_common::ActionError::KernelError(0),
+                message: Some(e.to_string()),
+            };
+        }
+
+        // Policy-routing entry (idempotent in the backend).
+        if let Err(e) = self.iprule.add_rule(table, table).await {
+            return ActionResult::Failed {
+                error: balansir_common::ActionError::KernelError(0),
+                message: Some(format!("ip rule: {e}")),
+            };
+        }
+
+        self.routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(policy_id, (table, table));
+        self.remember(policy_id, fingerprint);
+        ActionResult::Applied {
+            execution_time_us: 0,
+            rule_id: Some(policy_id),
+        }
     }
 }
 
@@ -175,8 +251,13 @@ impl NftablesExecutor {
                     // in gateway mode LAN clients' packets traverse forward;
                     // the appliance's own traffic (xray direct outbounds,
                     // probes) traverses output. Both need interception.
-                    self.backend
-                        .ensure_hooked_chain("output", &["type", "filter", "hook", "output", "priority", "0", "policy", "accept;"])?;
+                    self.backend.ensure_hooked_chain(
+                        "output",
+                        &[
+                            "type", "filter", "hook", "output", "priority", "0", "policy",
+                            "accept;",
+                        ],
+                    )?;
                     self.backend.add_rule_to_chain("output", &spec)?;
                     self.backend.add_rule_to_chain("forward", &spec)?;
                     installed += 1;
@@ -462,10 +543,11 @@ impl Executor for NftablesExecutor {
                 balansir_common::ActionType::Allow,
                 balansir_common::ActionType::Reject,
                 balansir_common::ActionType::Mark,
+                balansir_common::ActionType::Route,
             ],
             max_rules: 1024,
             max_fwmarks: 256,
-            max_route_tables: 0,
+            max_route_tables: 256,
         })
     }
 
@@ -490,6 +572,14 @@ impl Executor for NftablesExecutor {
                 .is_some()
         {
             return ActionResult::AlreadyApplied;
+        }
+
+        // Route: mark the flow (nft) AND install the `ip rule` that binds the
+        // fwmark to the routing table (M12 per-domain / per-egress routing).
+        if let balansir_common::Action::Route { table } = request.action {
+            return self
+                .execute_route(policy_id, request, fingerprint, table)
+                .await;
         }
 
         let spec = match request.action {
@@ -536,6 +626,18 @@ impl Executor for NftablesExecutor {
 
     async fn flush(&self) -> Result<()> {
         self.backend.flush()?;
+        // Drop the policy-routing entries too, so a flush never orphans an
+        // `ip rule` behind a torn-down nft chain.
+        let routes: Vec<(u32, u32)> = self
+            .routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, pair)| pair)
+            .collect();
+        for (fwmark, table) in routes {
+            let _ = self.iprule.del_rule(fwmark, table).await;
+        }
         *self.installed.lock().unwrap_or_else(|e| e.into_inner()) = HashMap::new();
         Ok(())
     }
@@ -543,6 +645,19 @@ impl Executor for NftablesExecutor {
     async fn remove_rule(&self, rule_id: u32) -> Result<()> {
         self.backend
             .remove_rule_by_comment(&rule_comment(rule_id))?;
+        // Tear down the policy-routing entry this rule installed, if any. The
+        // guard is dropped before the await (MutexGuard is not Send).
+        let route = self
+            .routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rule_id);
+        if let Some((fwmark, table)) = route {
+            self.iprule
+                .del_rule(fwmark, table)
+                .await
+                .map_err(balansir_common::Error::Fatal)?;
+        }
         self.forget(rule_id);
         Ok(())
     }

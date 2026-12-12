@@ -142,7 +142,12 @@ impl TcpReassembler {
         // never call `self.flows.remove` while `flow` is alive.
         let max_bytes = self.max_bytes;
         let (result, drop_flow) = (|| {
-            let flow = self.flows.get_mut(&key).unwrap();
+            // Inserted just above; a missing flow here would be an internal
+            // invariant break — never panic on the per-packet DPI path.
+            let flow = match self.flows.get_mut(&key) {
+                Some(f) => f,
+                None => return (None, false),
+            };
             flow.last_seen = Instant::now();
 
             if let Some(decided) = &flow.decided {

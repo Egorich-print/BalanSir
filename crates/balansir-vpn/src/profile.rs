@@ -192,6 +192,11 @@ pub struct ProfileHealth {
     pub sample_count: u64,
     /// Ramp-up weight step for recovery (see `VpnPool::recovery_ramp`).
     pub weight: u32,
+    /// Policy-routing table assigned to this profile's egress (multi-VPN,
+    /// M12). `None` when no table has been assigned. Per-domain `route_table`
+    /// policy rules target this number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_table: Option<u32>,
     /// Human-readable reasons behind the current state.
     pub reasons: Vec<String>,
 }

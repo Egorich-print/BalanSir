@@ -100,6 +100,10 @@ fn error_response(detail: &str) -> Response {
     (axum::http::StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
 }
 
+// Pre-existing signature (b87850d); newer clippy flags the large Response
+// error variant. Boxing it would ripple through every handler for zero
+// practical gain — silenced deliberately.
+#[allow(clippy::result_large_err)]
 async fn snapshot_or_unavailable(
     state: &ApiState,
 ) -> Result<balansir_common::subsystems::SubsystemSnapshot, Response> {
@@ -137,6 +141,81 @@ pub async fn get_snapshot(State(state): State<Arc<ApiState>>) -> Response {
     match snapshot_or_unavailable(&state).await {
         Ok(snapshot) => Json(snapshot).into_response(),
         Err(resp) => resp,
+    }
+}
+
+/// Envelope variant for `/api/v1/subsystems` (hardware-agnostic, consistent shape).
+pub async fn get_snapshot_envelope(
+    AxExt(req): AxExt<crate::RequestId>,
+    State(state): State<Arc<ApiState>>,
+) -> Response {
+    let rid = req_id(&req);
+    match snapshot_or_unavailable(&state).await {
+        Ok(snapshot) => {
+            Json(crate::response::ApiResponse::ok_in_ext(snapshot, rid)).into_response()
+        }
+        Err(_) => envelope_status(
+            "SUBSYSTEM_UNAVAILABLE",
+            "subsystem managers not attached (daemon not wired?)",
+            AxStatus::SERVICE_UNAVAILABLE,
+            rid,
+        ),
+    }
+}
+
+/// Envelope variant for `/api/v1/system`.
+pub async fn get_system_envelope(
+    AxExt(req): AxExt<crate::RequestId>,
+    State(state): State<Arc<ApiState>>,
+) -> Response {
+    let rid = req_id(&req);
+    match snapshot_or_unavailable(&state).await {
+        Ok(snapshot) => {
+            let system = SystemInfo {
+                cpu: CpuInfo {
+                    usage_percent: snapshot.system.cpu_percent,
+                    load1: snapshot.system.load1,
+                    load5: snapshot.system.load5,
+                    load15: snapshot.system.load15,
+                },
+                memory: MemoryInfo {
+                    used_mb: snapshot.system.mem_used_mb,
+                    total_mb: snapshot.system.mem_total_mb,
+                },
+                load: LoadInfo {
+                    load1: snapshot.system.load1,
+                    load5: snapshot.system.load5,
+                    load15: snapshot.system.load15,
+                },
+                uptime_secs: snapshot.system.uptime_secs,
+                filesystems: snapshot.system.filesystems,
+                interface_rates: snapshot.interface_rates,
+            };
+            Json(crate::response::ApiResponse::ok_in_ext(system, rid)).into_response()
+        }
+        Err(_) => envelope_status(
+            "SUBSYSTEM_UNAVAILABLE",
+            "subsystem managers not attached (daemon not wired?)",
+            AxStatus::SERVICE_UNAVAILABLE,
+            rid,
+        ),
+    }
+}
+
+/// Envelope variant for `/api/v1/interfaces`.
+pub async fn get_interfaces_envelope(
+    AxExt(req): AxExt<crate::RequestId>,
+    State(state): State<Arc<ApiState>>,
+) -> Response {
+    let rid = req_id(&req);
+    match snapshot_or_unavailable(&state).await {
+        Ok(s) => Json(crate::response::ApiResponse::ok_in_ext(s.interfaces, rid)).into_response(),
+        Err(_) => envelope_status(
+            "SUBSYSTEM_UNAVAILABLE",
+            "subsystem managers not attached (daemon not wired?)",
+            AxStatus::SERVICE_UNAVAILABLE,
+            rid,
+        ),
     }
 }
 
@@ -386,14 +465,10 @@ pub async fn get_qos(State(state): State<Arc<ApiState>>) -> Response {
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    Json(serde_json::json!({
-        "desired": snapshot.qos.desired,
-        "applied": snapshot.qos.applied,
-        "capabilities": snapshot.qos.capabilities,
-        "drift": snapshot.qos.drift,
-        "last_error": snapshot.qos.last_error,
-    }))
-    .into_response()
+    // Use the typed `QosSnapshot` (balansir-common) instead of an ad-hoc JSON
+    // shape so new fields (e.g. last error, drift timestamp) propagate
+    // without separate serializer maintenance.
+    Json(snapshot.qos).into_response()
 }
 
 /// Body for `POST /qos`.
@@ -505,17 +580,47 @@ pub async fn set_mac(
         Err(resp) => return resp,
     };
     let mac = body.mac.trim().to_string();
-    // Client-side sanity only; the executor validates strictly.
-    if !mac
-        .split(':')
-        .all(|octet| !octet.is_empty() && octet.len() <= 2)
-    {
-        return error_response("malformed MAC address");
+    if validate_mac_strict(&mac).is_none() {
+        return error_response(
+            "malformed MAC address (expected aa:bb:cc:dd:ee:ff, unicast, 6 octets)",
+        );
     }
     match control.set_mac(&interface, &mac).await {
         Ok(result) => Json(result).into_response(),
         Err(e) => error_response(&e),
     }
+}
+
+fn validate_mac_strict(input: &str) -> Option<String> {
+    let cleaned: String = input
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit() || *c == ':' || *c == '-')
+        .collect();
+    let parts: Vec<&str> = cleaned
+        .split([':', '-'])
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() != 6 || parts.iter().any(|p| p.len() > 2) {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = parts
+        .iter()
+        .map(|p| u8::from_str_radix(p, 16).ok())
+        .collect();
+    let bytes = bytes?;
+    if bytes[0] & 0x01 != 0 {
+        return None; // multicast
+    }
+    if bytes.iter().all(|&b| b == 0) || bytes.iter().all(|&b| b == 0xff) {
+        return None; // all-zero / broadcast
+    }
+    Some(
+        bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(":"),
+    )
 }
 
 /// `POST /interfaces/:interface/mac/restore` — restore the factory MAC.
@@ -826,5 +931,918 @@ pub async fn set_mptcp_endpoints(
     match control.mptcp_set_endpoints(body.endpoints).await {
         Ok(result) => Json(result).into_response(),
         Err(e) => error_response(&e),
+    }
+}
+
+// ────────────────────────── v1 envelope wrappers ───────────────────────────
+//
+// These wrap the legacy flat handlers above and present a uniform envelope
+// `{ success, data, error, meta }` (with `meta.request_id` from
+// request_id_middleware). The legacy routes stay at root for backward compat.
+// Status codes follow REST: 400 (bad input), 404 (not found), 409 (conflict),
+// 500 (downstream failure), 503 (control plane not attached).
+
+use crate::response::ApiResponse;
+use axum::extract::Extension as AxExt;
+use axum::http::StatusCode as AxStatus;
+
+fn req_id(rid: &crate::RequestId) -> Option<&str> {
+    Some(&rid.0)
+}
+
+fn envelope_status(code: &str, message: &str, status: AxStatus, rid: Option<&str>) -> Response {
+    (
+        status,
+        Json(ApiResponse::<()>::err_in_ext(code, message, rid)),
+    )
+        .into_response()
+}
+
+// --- Wi-Fi ---
+pub async fn wifi_scan_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::Json(body): axum::Json<WifiScanBody>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    match control.wifi_scan(&body.interface).await {
+        Ok(r) => Json(ApiResponse::ok_in_ext(r, rid_str)).into_response(),
+        Err(e) => envelope_status(
+            "WIFI_SCAN_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+pub async fn wifi_connect_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::Json(body): axum::Json<WifiConnectBody>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    match control
+        .wifi_connect(
+            &body.interface,
+            &body.ssid,
+            body.password,
+            body.identity,
+            body.security,
+        )
+        .await
+    {
+        Ok(r) => Json(ApiResponse::ok_in_ext(r, rid_str)).into_response(),
+        Err(e) => envelope_status(
+            "WIFI_CONNECT_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+pub async fn wifi_disconnect_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::Json(body): axum::Json<WifiDisconnectBody>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    match control.wifi_disconnect(&body.interface).await {
+        Ok(r) => Json(ApiResponse::ok_in_ext(r, rid_str)).into_response(),
+        Err(e) => envelope_status(
+            "WIFI_DISCONNECT_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+// --- B4 ---
+pub async fn set_b4_paused_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    let paused = match body.get("paused").and_then(|v| v.as_bool()) {
+        Some(p) => p,
+        None => {
+            return envelope_status(
+                "BAD_REQUEST",
+                r#"body requires "paused": true|false"#,
+                AxStatus::BAD_REQUEST,
+                rid_str,
+            )
+        }
+    };
+    match control.b4_set_paused(paused).await {
+        Ok(()) => Json(ApiResponse::ok_in_ext(
+            serde_json::json!({"paused": paused}),
+            rid_str,
+        ))
+        .into_response(),
+        Err(e) => envelope_status(
+            "B4_PAUSE_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+pub async fn notify_b4_discovery_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::Json(body): axum::Json<DiscoveryNotifyBody>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    match control.b4_notify_discovery(&body.domain).await {
+        Ok(selected) => Json(ApiResponse::ok_in_ext(
+            serde_json::json!({"domain": body.domain, "selected": selected}),
+            rid_str,
+        ))
+        .into_response(),
+        Err(e) => envelope_status(
+            "B4_NOTIFY_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+// --- DPI ---
+pub async fn set_dpi_paused_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    let paused = match body.get("paused").and_then(|v| v.as_bool()) {
+        Some(p) => p,
+        None => {
+            return envelope_status(
+                "BAD_REQUEST",
+                r#"body requires "paused": true|false"#,
+                AxStatus::BAD_REQUEST,
+                rid_str,
+            )
+        }
+    };
+    match control.dpi_set_paused(paused).await {
+        Ok(()) => Json(ApiResponse::ok_in_ext(
+            serde_json::json!({"paused": paused}),
+            rid_str,
+        ))
+        .into_response(),
+        Err(e) => envelope_status(
+            "DPI_PAUSE_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+// --- Xray ---
+pub async fn set_xray_paused_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    let paused = match body.get("paused").and_then(|v| v.as_bool()) {
+        Some(p) => p,
+        None => {
+            return envelope_status(
+                "BAD_REQUEST",
+                r#"body requires "paused": true|false"#,
+                AxStatus::BAD_REQUEST,
+                rid_str,
+            )
+        }
+    };
+    match control.xray_set_paused(paused).await {
+        Ok(()) => Json(ApiResponse::ok_in_ext(
+            serde_json::json!({"paused": paused}),
+            rid_str,
+        ))
+        .into_response(),
+        Err(e) => envelope_status(
+            "XRAY_PAUSE_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+pub async fn select_xray_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    let profile = match body.get("profile").and_then(|v| v.as_str()) {
+        Some(p) if !p.trim().is_empty() => p.trim().to_string(),
+        _ => {
+            return envelope_status(
+                "BAD_REQUEST",
+                r#"body requires "profile": <endpoint name>"#,
+                AxStatus::BAD_REQUEST,
+                rid_str,
+            )
+        }
+    };
+    match control.xray_select(&profile).await {
+        Ok(()) => Json(ApiResponse::ok_in_ext(
+            serde_json::json!({"pinned": profile}),
+            rid_str,
+        ))
+        .into_response(),
+        Err(e) => envelope_status(
+            "XRAY_SELECT_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+pub async fn rotate_xray_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    match control.xray_rotate().await {
+        Ok(()) => Json(ApiResponse::ok_in_ext(
+            serde_json::json!({"rotated": true}),
+            rid_str,
+        ))
+        .into_response(),
+        Err(e) => envelope_status(
+            "XRAY_ROTATE_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+// --- VPN pool ---
+pub async fn set_vpn_paused_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    let paused = match body.get("paused").and_then(|v| v.as_bool()) {
+        Some(p) => p,
+        None => {
+            return envelope_status(
+                "BAD_REQUEST",
+                r#"body requires "paused": true|false"#,
+                AxStatus::BAD_REQUEST,
+                rid_str,
+            )
+        }
+    };
+    match control.vpn_set_paused(paused).await {
+        Ok(()) => Json(ApiResponse::ok_in_ext(
+            serde_json::json!({"paused": paused}),
+            rid_str,
+        ))
+        .into_response(),
+        Err(e) => envelope_status(
+            "VPN_PAUSE_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+pub async fn refresh_vpn_pool_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    match control.vpn_refresh().await {
+        Ok(()) => Json(ApiResponse::ok_in_ext(
+            serde_json::json!({"refreshed": true}),
+            rid_str,
+        ))
+        .into_response(),
+        Err(e) => envelope_status(
+            "VPN_REFRESH_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+pub async fn rotate_vpn_pool_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    match control.vpn_rotate().await {
+        Ok(()) => Json(ApiResponse::ok_in_ext(
+            serde_json::json!({"rotated": true}),
+            rid_str,
+        ))
+        .into_response(),
+        Err(e) => envelope_status(
+            "VPN_ROTATE_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+pub async fn pin_vpn_pool_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    let profile_id = body
+        .get("profile_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    match control.vpn_set_pin(profile_id.clone()).await {
+        Ok(()) => Json(ApiResponse::ok_in_ext(
+            serde_json::json!({"pinned": profile_id}),
+            rid_str,
+        ))
+        .into_response(),
+        Err(e) => envelope_status(
+            "VPN_PIN_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+// --- QoS ---
+pub async fn set_qos_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::Json(body): axum::Json<QosIntentBody>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    let mut configs = Vec::new();
+    for entry in body.interfaces {
+        let interface = entry.interface.trim().to_string();
+        if interface.is_empty() {
+            return envelope_status(
+                "BAD_REQUEST",
+                "qos interface must not be empty",
+                AxStatus::BAD_REQUEST,
+                rid_str,
+            );
+        }
+        let kind = match entry.kind.as_deref().unwrap_or("fq_codel") {
+            "fq_codel" => QdiscKind::FqCodel,
+            "cake" => QdiscKind::Cake,
+            "ingress" => QdiscKind::Ingress,
+            other => {
+                return envelope_status(
+                    "BAD_REQUEST",
+                    &format!("unsupported qdisc kind: {other}"),
+                    AxStatus::BAD_REQUEST,
+                    rid_str,
+                )
+            }
+        };
+        let direction = match entry.direction.as_deref().unwrap_or("egress") {
+            "egress" => QosDirection::Egress,
+            "ingress" => QosDirection::Ingress,
+            other => {
+                return envelope_status(
+                    "BAD_REQUEST",
+                    &format!("unsupported qos direction: {other}"),
+                    AxStatus::BAD_REQUEST,
+                    rid_str,
+                )
+            }
+        };
+        configs.push(QosConfig {
+            interface,
+            direction,
+            kind,
+            bandwidth_bps: entry.bandwidth_mbps.map(|m| m * 1_000_000),
+            latency_target_ms: entry.latency_target_ms,
+            overhead_bytes: None,
+            ecn: true,
+            wash: false,
+            memory_limit_bytes: None,
+            classes: vec![],
+            comment: QosConfig::identity(entry.interface.trim()),
+        });
+    }
+    match control.set_qos_intent(configs).await {
+        Ok(()) => Json(ApiResponse::ok_in_ext(
+            serde_json::json!({"ok": true}),
+            rid_str,
+        ))
+        .into_response(),
+        Err(e) => envelope_status("QOS_FAILED", &e, AxStatus::UNPROCESSABLE_ENTITY, rid_str),
+    }
+}
+
+pub async fn remove_qos_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::extract::Path(interface): axum::extract::Path<String>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    match control.remove_qos(&interface).await {
+        Ok(()) => Json(ApiResponse::ok_in_ext(
+            serde_json::json!({"ok": true}),
+            rid_str,
+        ))
+        .into_response(),
+        Err(e) => envelope_status(
+            "QOS_REMOVE_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+// --- MAC cloning ---
+fn validate_mac_strict_envelope(input: &str) -> Option<String> {
+    let cleaned: String = input
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit() || *c == ':' || *c == '-')
+        .collect();
+    let parts: Vec<&str> = cleaned
+        .split([':', '-'])
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() != 6 || parts.iter().any(|p| p.len() > 2) {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = parts
+        .iter()
+        .map(|p| u8::from_str_radix(p, 16).ok())
+        .collect();
+    let bytes = bytes?;
+    if bytes[0] & 0x01 != 0 {
+        return None;
+    }
+    if bytes.iter().all(|&b| b == 0) || bytes.iter().all(|&b| b == 0xff) {
+        return None;
+    }
+    Some(
+        bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(":"),
+    )
+}
+
+pub async fn set_mac_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::extract::Path(interface): axum::extract::Path<String>,
+    axum::Json(body): axum::Json<SetMacBody>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    let mac = body.mac.trim().to_string();
+    if validate_mac_strict_envelope(&mac).is_none() {
+        return envelope_status(
+            "INVALID_MAC",
+            "malformed MAC (expected aa:bb:cc:dd:ee:ff, unicast, 6 octets)",
+            AxStatus::BAD_REQUEST,
+            rid_str,
+        );
+    }
+    match control.set_mac(&interface, &mac).await {
+        Ok(r) => Json(ApiResponse::ok_in_ext(r, rid_str)).into_response(),
+        Err(e) => envelope_status(
+            "MAC_SET_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+pub async fn restore_mac_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::extract::Path(interface): axum::extract::Path<String>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    match control.restore_mac(&interface).await {
+        Ok(r) => Json(ApiResponse::ok_in_ext(r, rid_str)).into_response(),
+        Err(e) => envelope_status(
+            "MAC_RESTORE_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+// --- Tailscale ---
+pub async fn tailscale_up_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::Json(body): axum::Json<TailscaleUpBody>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    match control.tailscale_up(body.auth_key).await {
+        Ok(r) => Json(ApiResponse::ok_in_ext(r, rid_str)).into_response(),
+        Err(e) => envelope_status(
+            "TAILSCALE_UP_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+pub async fn tailscale_down_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    match control.tailscale_down().await {
+        Ok(r) => Json(ApiResponse::ok_in_ext(r, rid_str)).into_response(),
+        Err(e) => envelope_status(
+            "TAILSCALE_DOWN_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+pub async fn tailscale_reconnect_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    match control.tailscale_reconnect().await {
+        Ok(r) => Json(ApiResponse::ok_in_ext(r, rid_str)).into_response(),
+        Err(e) => envelope_status(
+            "TAILSCALE_RECONNECT_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+pub async fn tailscale_set_routes_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::Json(body): axum::Json<TailscaleRoutesBody>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    for route in &body.routes {
+        if route.parse::<std::net::IpAddr>().is_err()
+            && route.parse::<std::net::Ipv4Addr>().is_err()
+            && route.parse::<std::net::Ipv6Addr>().is_err()
+        {
+            let prefix_ok = route
+                .split('/')
+                .nth(1)
+                .map(|p| p.parse::<u8>().is_ok())
+                .unwrap_or(false);
+            let addr_ok = route
+                .split('/')
+                .next()
+                .map(|a| a.parse::<std::net::IpAddr>().is_ok())
+                .unwrap_or(false);
+            if !(prefix_ok && addr_ok) {
+                return envelope_status(
+                    "INVALID_ROUTE",
+                    &format!("malformed route: {route}"),
+                    AxStatus::BAD_REQUEST,
+                    rid_str,
+                );
+            }
+        }
+    }
+    match control
+        .tailscale_set_routes(body.routes, body.exit_node)
+        .await
+    {
+        Ok(r) => Json(ApiResponse::ok_in_ext(r, rid_str)).into_response(),
+        Err(e) => envelope_status(
+            "TAILSCALE_ROUTES_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+// --- MPTCP ---
+pub async fn set_mptcp_enabled_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::Json(body): axum::Json<MptcpEnabledBody>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    match control.mptcp_set_enabled(body.enabled).await {
+        Ok(r) => Json(ApiResponse::ok_in_ext(r, rid_str)).into_response(),
+        Err(e) => envelope_status(
+            "MPTCP_ENABLED_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
+    }
+}
+
+pub async fn set_mptcp_endpoints_envelope(
+    AxExt(rid): AxExt<crate::RequestId>,
+    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::ApiState>>,
+    axum::Json(body): axum::Json<MptcpEndpointsBody>,
+) -> Response {
+    let rid_str = req_id(&rid);
+    let control = match control_or_unavailable(&state) {
+        Ok(c) => c,
+        Err(_) => {
+            return envelope_status(
+                "CONTROL_UNAVAILABLE",
+                "control plane not attached",
+                AxStatus::SERVICE_UNAVAILABLE,
+                rid_str,
+            )
+        }
+    };
+    for (addr, _) in &body.endpoints {
+        if addr.parse::<std::net::IpAddr>().is_err() {
+            return envelope_status(
+                "INVALID_ENDPOINT",
+                &format!("invalid endpoint address: {addr}"),
+                AxStatus::BAD_REQUEST,
+                rid_str,
+            );
+        }
+    }
+    match control.mptcp_set_endpoints(body.endpoints).await {
+        Ok(r) => Json(ApiResponse::ok_in_ext(r, rid_str)).into_response(),
+        Err(e) => envelope_status(
+            "MPTCP_ENDPOINTS_FAILED",
+            &e,
+            AxStatus::UNPROCESSABLE_ENTITY,
+            rid_str,
+        ),
     }
 }

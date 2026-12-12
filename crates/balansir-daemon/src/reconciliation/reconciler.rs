@@ -25,12 +25,15 @@ use tracing::{debug, error, info, warn};
 /// commit/rollback. This type adapts the daemon's state and executor to the
 /// coordinator's provider abstractions and keeps the daemon-facing API stable.
 pub struct Reconciler {
-    desired_state: Arc<tokio::sync::Mutex<DesiredState>>,
+    // `Arc<Mutex<Arc<T>>>`: readers (provider/planner/snapshot) get a cheap
+    // `Arc` clone instead of a full-state copy; writers use `Arc::make_mut`
+    // (clone-on-write only while an `Arc` is still shared). TECH_DEBT M2.
+    desired_state: Arc<tokio::sync::Mutex<Arc<DesiredState>>>,
     /// The desired state *as authored* (pre-compilation, domains still
     /// present). P6 (ADR-023): the DNS resync loop re-runs the flow compiler
     /// over this to pick up changed DNS observations. `None` until set.
     desired_raw: Arc<tokio::sync::Mutex<Option<DesiredState>>>,
-    actual_state: Arc<tokio::sync::Mutex<ActualState>>,
+    actual_state: Arc<tokio::sync::Mutex<Arc<ActualState>>>,
     config: ReconcilerConfig,
     coordinator: Arc<Coordinator>,
     /// Coordinator event fan-out; the API bridge (and any other observer) can
@@ -156,8 +159,8 @@ impl Reconciler {
         executor: Arc<dyn ExecutorAdapter>,
         config: ReconcilerConfig,
     ) -> Self {
-        let desired = Arc::new(tokio::sync::Mutex::new(desired_state));
-        let actual = Arc::new(tokio::sync::Mutex::new(ActualState::default()));
+        let desired = Arc::new(tokio::sync::Mutex::new(Arc::new(desired_state)));
+        let actual = Arc::new(tokio::sync::Mutex::new(Arc::new(ActualState::default())));
 
         let actual_store = Arc::new(DaemonActualStore {
             actual: actual.clone(),
@@ -239,7 +242,7 @@ impl Reconciler {
         state_store: &impl balansir_common::state::StateStore,
     ) -> ReconciliationResult<()> {
         let state = self.desired_state.lock().await;
-        let data = postcard::to_allocvec(&*state)
+        let data = postcard::to_allocvec(&**state)
             .map_err(|e| ReconciliationError::Serialize(e.to_string()))?;
         state_store
             .save("desired_state", &data)
@@ -261,7 +264,7 @@ impl Reconciler {
         };
         *self.desired_raw.lock().await = Some(raw);
         *self.config_fingerprint.lock().await = Some(balansir_common::config_fingerprint(&state));
-        *self.desired_state.lock().await = state;
+        *self.desired_state.lock().await = Arc::new(state);
     }
 
     /// The executor adapter this reconciler commands (P7.2: the B4 controller
@@ -334,7 +337,7 @@ impl Reconciler {
 
     /// Current desired state (read snapshot).
     pub async fn desired(&self) -> DesiredState {
-        self.desired_state.lock().await.clone()
+        self.desired_state.lock().await.as_ref().clone()
     }
 
     /// Get the fingerprint of the last accepted config (P4.8, ADR-021), or
@@ -353,7 +356,7 @@ impl Reconciler {
 
     /// Get current desired state.
     pub async fn get_desired(&self) -> DesiredState {
-        self.desired_state.lock().await.clone()
+        self.desired_state.lock().await.as_ref().clone()
     }
 
     /// Get the raw (authored, pre-compilation) desired state, if set.
@@ -382,7 +385,7 @@ impl Reconciler {
         let fp = balansir_common::config_fingerprint(&candidate);
         let prev = {
             let mut desired = self.desired_state.lock().await;
-            std::mem::replace(&mut *desired, candidate)
+            std::mem::replace(&mut *desired, Arc::new(candidate))
         };
 
         match self.coordinator.reconcile(reason).await {
@@ -402,17 +405,21 @@ impl Reconciler {
 
     /// Add a desired rule.
     pub async fn add_rule(&self, rule: DesiredRule) {
-        self.desired_state.lock().await.rules.push(rule);
+        Arc::make_mut(&mut *self.desired_state.lock().await)
+            .rules
+            .push(rule);
     }
 
     /// Remove a desired rule.
     pub async fn remove_rule(&self, id: u32) {
-        self.desired_state.lock().await.rules.retain(|r| r.id != id);
+        Arc::make_mut(&mut *self.desired_state.lock().await)
+            .rules
+            .retain(|r| r.id != id);
     }
 
     /// Get current actual state (for testing and monitoring).
     pub async fn get_actual(&self) -> ActualState {
-        self.actual_state.lock().await.clone()
+        self.actual_state.lock().await.as_ref().clone()
     }
 
     /// A2: reconcile kernel orphans after an ack-gap / executor restart.
@@ -430,7 +437,7 @@ impl Reconciler {
     pub async fn sync_actual_from_executor(&self) -> ReconciliationResult<()> {
         let ids = self.executor.actual_rule_ids().await;
         let mut actual = self.actual_state.lock().await;
-        actual.active_rules = ids
+        Arc::make_mut(&mut *actual).active_rules = ids
             .into_iter()
             .map(|id| ActualRule {
                 id,
@@ -474,7 +481,6 @@ impl Reconciler {
         let gen = self.generation();
         self.planner.build_plan(&desired, &actual, gen)
     }
-
     /// Dry-run (M3.4.3): compute the reconciliation plan exactly as a real
     /// reconcile would, without executing it.
     ///
@@ -602,10 +608,10 @@ impl Reconciler {
         };
         let recompiled = compiler.compile(&raw);
         let mut desired = self.desired_state.lock().await;
-        if *desired == recompiled {
+        if **desired == recompiled {
             return false;
         }
-        *desired = recompiled.clone();
+        *desired = Arc::new(recompiled.clone());
         drop(desired);
         *self.config_fingerprint.lock().await =
             Some(balansir_common::config_fingerprint(&recompiled));

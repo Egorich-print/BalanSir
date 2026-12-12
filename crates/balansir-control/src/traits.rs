@@ -9,9 +9,11 @@ use std::sync::Arc;
 /// Provides the desired (target) state of the system.
 ///
 /// Concrete sources: config files, profiles, API overrides, plugins.
+/// Returns a shared `Arc` so the coordinator can pass it to the planner,
+/// snapshot and rollback without cloning it (TECH_DEBT M2).
 #[async_trait]
 pub trait DesiredProvider: Send + Sync {
-    async fn desired(&self) -> ControlResult<DesiredState>;
+    async fn desired(&self) -> ControlResult<Arc<DesiredState>>;
 }
 
 /// Provides the current (actual) state of the system.
@@ -19,7 +21,7 @@ pub trait DesiredProvider: Send + Sync {
 /// Sources: local daemon, remote node, Kubernetes, SSH, simulator.
 #[async_trait]
 pub trait StateProvider: Send + Sync {
-    async fn actual(&self) -> ControlResult<ActualState>;
+    async fn actual(&self) -> ControlResult<Arc<ActualState>>;
 }
 
 /// Builds a reconciliation plan by diffing desired vs actual state.

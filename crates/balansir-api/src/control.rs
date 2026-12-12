@@ -199,12 +199,12 @@ impl ControlPlane {
     }
 
     /// Read the current desired state (GET /desired).
-    pub async fn desired(&self) -> ControlResult<DesiredState> {
+    pub async fn desired(&self) -> ControlResult<Arc<DesiredState>> {
         self.desired.desired().await
     }
 
     /// Read the current actual state (GET /actual).
-    pub async fn actual(&self) -> ControlResult<ActualState> {
+    pub async fn actual(&self) -> ControlResult<Arc<ActualState>> {
         self.actual.actual().await
     }
 
@@ -236,7 +236,7 @@ impl ControlPlane {
             {
                 Ok(()) => Ok(()),
                 Err(e) => {
-                    updater.set_desired(prev).await;
+                    updater.set_desired((*prev).clone()).await;
                     Err(e)
                 }
             }
@@ -285,32 +285,32 @@ impl ControlPlane {
 /// transactional `/reload`: the coordinator reads and the reload writes the
 /// same store, so a rollback restores exactly what was live before.
 pub struct UpdatableDesiredStore {
-    inner: tokio::sync::Mutex<DesiredState>,
+    inner: tokio::sync::Mutex<Arc<DesiredState>>,
 }
 
 impl UpdatableDesiredStore {
     pub fn new(state: DesiredState) -> Self {
         Self {
-            inner: tokio::sync::Mutex::new(state),
+            inner: tokio::sync::Mutex::new(Arc::new(state)),
         }
     }
 }
 
 #[async_trait]
 impl DesiredProvider for UpdatableDesiredStore {
-    async fn desired(&self) -> ControlResult<DesiredState> {
-        Ok(self.inner.lock().await.clone())
+    async fn desired(&self) -> ControlResult<Arc<DesiredState>> {
+        Ok(Arc::clone(&*self.inner.lock().await))
     }
 }
 
 #[async_trait]
 impl DesiredUpdater for UpdatableDesiredStore {
     async fn set_desired(&self, state: DesiredState) {
-        *self.inner.lock().await = state;
+        *self.inner.lock().await = Arc::new(state);
     }
 
     async fn desired(&self) -> ControlResult<DesiredState> {
-        Ok(self.inner.lock().await.clone())
+        Ok(self.inner.lock().await.as_ref().clone())
     }
 }
 

@@ -6,12 +6,30 @@
 //! and current `/proc/stat` samples (the caller keeps the previous sample).
 
 use balansir_common::subsystems::FilesystemInfo;
+use balansir_platform::{LinuxSystemInfo, MountEntry, SystemInfoProvider};
 use libc;
 use std::time::Duration;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CpuSample {
     pub idle: u64,
     pub total: u64,
+}
+
+impl From<balansir_platform::sysinfo::CpuSample> for CpuSample {
+    fn from(v: balansir_platform::sysinfo::CpuSample) -> Self {
+        Self {
+            idle: v.idle,
+            total: v.total,
+        }
+    }
+}
+impl From<CpuSample> for balansir_platform::sysinfo::CpuSample {
+    fn from(v: CpuSample) -> Self {
+        Self {
+            idle: v.idle,
+            total: v.total,
+        }
+    }
 }
 
 /// Read the aggregate CPU sample from `/proc/stat`.
@@ -86,20 +104,28 @@ pub fn uptime_secs() -> Option<u64> {
     Some(secs as u64)
 }
 
-/// A full system stats sample; `None` when `/proc` is not available (non-Linux
-/// or restricted sandbox).
-pub fn system_stats(
+/// HAL-aware variant — accepts any `SystemInfoProvider` (Linux real or Mock for tests).
+/// This is the platform-agnostic entry point; `system_stats()` below delegates to `LinuxSystemInfo`.
+pub fn system_stats_with_provider(
     prev_cpu: Option<&CpuSample>,
+    provider: &dyn SystemInfoProvider,
 ) -> Option<(balansir_common::subsystems::SystemStats, CpuSample)> {
-    let cur = read_cpu_sample()?;
-    let (mem_used, mem_total) = mem_used_mb()?;
-    let (l1, l5, l15) = load_averages()?;
-    let up = uptime_secs().unwrap_or(0);
+    let cur_p = provider.cpu_sample()?;
+    let cur = CpuSample {
+        idle: cur_p.idle,
+        total: cur_p.total,
+    };
+    let (mem_used, mem_total) = provider.mem_info()?;
+    let (l1, l5, l15) = provider.load_averages()?;
+    let up = provider.uptime_secs().unwrap_or(0);
     let cpu = match prev_cpu {
         Some(prev) => cpu_percent(prev, &cur),
         None => 0.0,
     };
-    let filesystems = read_filesystems().unwrap_or_default();
+    let filesystems = provider
+        .mounts()
+        .map(|entries| filesystems_from_entries(&entries))
+        .unwrap_or_default();
     let stats = balansir_common::subsystems::SystemStats {
         cpu_percent: cpu.round(),
         mem_used_mb: mem_used,
@@ -113,12 +139,12 @@ pub fn system_stats(
     Some((stats, cur))
 }
 
-/// Current unix epoch milliseconds.
-pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+/// A full system stats sample; `None` when `/proc` is not available (non-Linux
+/// or restricted sandbox). Delegates to `LinuxSystemInfo` via HAL.
+pub fn system_stats(
+    prev_cpu: Option<&CpuSample>,
+) -> Option<(balansir_common::subsystems::SystemStats, CpuSample)> {
+    system_stats_with_provider(prev_cpu, &LinuxSystemInfo)
 }
 
 /// Compute bits/sec between two counter samples separated by `elapsed`.
@@ -132,19 +158,23 @@ pub fn rate_bps(prev: u64, cur: u64, elapsed: Duration) -> u64 {
     ((delta as u128) * 8000 / elapsed_ms) as u64
 }
 
-/// Read filesystem usage from `/proc/mounts` using `statfs`.
+/// Read filesystem usage from the live `/proc/mounts` table using `statfs`.
+/// Legacy direct reader; the HAL-aware path is `system_stats_with_provider`.
 pub fn read_filesystems() -> Option<Vec<FilesystemInfo>> {
-    let raw = std::fs::read_to_string("/proc/mounts").ok()?;
+    let provider = LinuxSystemInfo;
+    provider
+        .mounts()
+        .map(|entries| filesystems_from_entries(&entries))
+}
+
+/// Build `FilesystemInfo` rows from parsed mount entries, probing each real
+/// mount point with `statfs`. Virtual filesystems and pseudo mount points
+/// are skipped; entries whose statfs fails (unreachable / fake path) are
+/// dropped without aborting the rest.
+pub fn filesystems_from_entries(entries: &[MountEntry]) -> Vec<FilesystemInfo> {
     let mut filesystems = Vec::new();
 
-    for line in raw.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 3 {
-            continue;
-        }
-        let _device = parts[0];
-        let fstype = parts[2];
-
+    for entry in entries {
         // Skip virtual filesystems
         let skip_fstypes = [
             "proc",
@@ -170,11 +200,11 @@ pub fn read_filesystems() -> Option<Vec<FilesystemInfo>> {
             "overlay",
             "squashfs",
         ];
-        if skip_fstypes.contains(&fstype) {
+        if skip_fstypes.contains(&entry.fstype.as_str()) {
             continue;
         }
 
-        let mount_point = parts[1];
+        let mount_point = entry.mount_point.as_str();
         // Skip mount points under /sys, /proc, /run, /dev (except root /dev)
         if mount_point.starts_with("/sys") || mount_point.starts_with("/proc") {
             continue;
@@ -187,7 +217,10 @@ pub fn read_filesystems() -> Option<Vec<FilesystemInfo>> {
         }
 
         // Use statfs to get filesystem usage
-        let mount_point_cstr = std::ffi::CString::new(mount_point).ok()?;
+        let mount_point_cstr = match std::ffi::CString::new(mount_point) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
         let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
         unsafe {
             if libc::statfs(mount_point_cstr.as_ptr(), &mut stat) != 0 {
@@ -213,11 +246,11 @@ pub fn read_filesystems() -> Option<Vec<FilesystemInfo>> {
             used_mb,
             available_mb: free_mb,
             usage_percent,
-            fstype: fstype.to_string(),
+            fstype: entry.fstype.clone(),
         });
     }
 
-    Some(filesystems)
+    filesystems
 }
 
 #[test]
@@ -268,4 +301,92 @@ fn proc_readers_work_on_linux() {
         assert!(up > 0);
         assert!(load.0.is_finite());
     }
+}
+
+#[test]
+fn system_stats_with_mock_is_deterministic() {
+    let mock = balansir_platform::MockSystemInfo {
+        cpu: Some(balansir_platform::sysinfo::CpuSample {
+            idle: 100,
+            total: 200,
+        }),
+        mem: Some((400, 1000)),
+        load: Some((0.7, 0.5, 0.3)),
+        uptime: Some(1234),
+        mounts: None,
+    };
+    let (stats, cur) = system_stats_with_provider(None, &mock).expect("mock stats");
+    assert_eq!(stats.mem_used_mb, 400);
+    assert_eq!(stats.mem_total_mb, 1000);
+    assert_eq!(stats.uptime_secs, 1234);
+    assert_eq!(cur.total, 200);
+    // Second sample shows CPU % calculation via provider deltas.
+    let prev = CpuSample {
+        idle: 50,
+        total: 100,
+    };
+    let (stats2, _) = system_stats_with_provider(Some(&prev), &mock).expect("mock stats2");
+    assert!(stats2.cpu_percent.is_finite());
+}
+
+#[test]
+fn filesystems_from_entries_skips_virtual_and_unreachable() {
+    use balansir_platform::MountEntry;
+    let entries = vec![
+        MountEntry {
+            device: "/dev/root".into(),
+            mount_point: "/".into(),
+            fstype: "squashfs".into(),
+        },
+        MountEntry {
+            device: "tmpfs".into(),
+            mount_point: "/tmp".into(),
+            fstype: "tmpfs".into(),
+        },
+        MountEntry {
+            device: "none".into(),
+            mount_point: "/sys".into(),
+            fstype: "sysfs".into(),
+        },
+        MountEntry {
+            device: "/dev/loop0".into(),
+            mount_point: "/data".into(),
+            fstype: "ext4".into(),
+        },
+    ];
+    let fs = filesystems_from_entries(&entries);
+    // squashfs / tmpfs / sysfs all skipped; /data is a fake mount point →
+    // statfs fails on non-Linux (macOS dev) and is dropped, not fatal.
+    assert!(fs.iter().all(|f| !f.fstype.is_empty()));
+    assert!(fs.iter().all(|f| f.mount_point != "/tmp"));
+    assert!(fs.iter().all(|f| f.fstype != "squashfs"));
+    assert!(fs.iter().all(|f| f.fstype != "sysfs"));
+}
+
+#[test]
+fn filesystems_from_entries_empty_is_empty() {
+    let fs = filesystems_from_entries(&[]);
+    assert!(fs.is_empty());
+}
+
+#[test]
+fn mock_mounts_flow_through_system_stats() {
+    use balansir_platform::MountEntry;
+    let mock = balansir_platform::MockSystemInfo {
+        cpu: Some(balansir_platform::sysinfo::CpuSample {
+            idle: 100,
+            total: 200,
+        }),
+        mem: Some((400, 1000)),
+        load: Some((0.7, 0.5, 0.3)),
+        uptime: Some(1234),
+        mounts: Some(vec![MountEntry {
+            device: "/dev/loop0".into(),
+            mount_point: "/".into(),
+            fstype: "squashfs".into(),
+        }]),
+    };
+    let (stats, _) = system_stats_with_provider(None, &mock).expect("mock stats");
+    // squashfs is a virtual fstype → filtered out, no filesystems reported.
+    assert!(stats.filesystems.is_empty());
 }

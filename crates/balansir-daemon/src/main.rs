@@ -404,12 +404,19 @@ async fn main() -> Result<()> {
 
                 if vpn_active != last_vpn_active {
                     if vpn_active {
-                        let proxy_addr = format!("127.0.0.1:{}", xray_socks_port).parse().unwrap();
-                        dns_forwarder_clone.set_vpn_proxy(Some(proxy_addr));
-                        info!(
-                            "DNS forwarder VPN proxy enabled (SOCKS5 127.0.0.1:{})",
-                            xray_socks_port
-                        );
+                        match format!("127.0.0.1:{xray_socks_port}").parse() {
+                            Ok(proxy_addr) => {
+                                dns_forwarder_clone.set_vpn_proxy(Some(proxy_addr));
+                                info!(
+                                    "DNS forwarder VPN proxy enabled (SOCKS5 127.0.0.1:{})",
+                                    xray_socks_port
+                                );
+                            }
+                            Err(e) => {
+                                warn!("invalid SOCKS5 proxy address ({xray_socks_port}): {e}");
+                                dns_forwarder_clone.set_vpn_proxy(None);
+                            }
+                        }
                     } else {
                         dns_forwarder_clone.set_vpn_proxy(None);
                         info!("DNS forwarder VPN proxy disabled");
@@ -503,8 +510,10 @@ async fn main() -> Result<()> {
 
         let api_bind_clone = api_bind.clone();
         let api_reconciler = Arc::clone(&reconciler);
+        let dns_forwarder_for_api = Arc::clone(&dns_forwarder);
         let api_metrics = Arc::clone(&metrics);
         tokio::spawn(async move {
+            let dns_ql = dns_forwarder_for_api.query_log();
             if let Err(e) = balansir_daemon::server::start_api_server(
                 manager,
                 api_reconciler,
@@ -513,18 +522,34 @@ async fn main() -> Result<()> {
                 #[cfg(feature = "xray")]
                 xray_control,
                 api_bind_clone,
+                dns_ql,
             )
             .await
             {
                 error!("API server error: {e}");
             }
         });
+        if let Ok(addr) = api_bind.parse::<std::net::SocketAddr>() {
+            if addr.ip().is_loopback() {
+                warn!(
+                    "API bound to loopback ({api_bind}): LAN clients (WebUI/curl) cannot reach it. \
+                     Set BALANSIR_API_BIND=0.0.0.0:8080 or [api] bind = \"0.0.0.0:8080\" to expose it."
+                );
+            }
+        }
         info!("API enabled on {api_bind}");
     }
 
     // Setup signal handlers
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
+
+    // H6: bound concurrent control connections. The daemon serves the executor
+    // plus occasional CLI clients; without a cap a burst of connects would
+    // spawn unbounded tasks (systemd TasksMax is the only backstop). A permit
+    // is held for the connection's lifetime.
+    const MAX_CONTROL_CONNECTIONS: usize = 32;
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONTROL_CONNECTIONS));
 
     loop {
         tokio::select! {
@@ -534,10 +559,20 @@ async fn main() -> Result<()> {
                         // Authenticate peer via SO_PEERCRED
                         match IpcServerConnection::accept(stream).await {
                             Ok(conn) => {
+                                let permit = match Arc::clone(&conn_limit).try_acquire_owned() {
+                                    Ok(p) => p,
+                                    Err(_) => {
+                                        warn!("control connection limit reached; rejecting peer UID {}", conn.peer_uid());
+                                        continue;
+                                    }
+                                };
                                 info!("Executor connected (UID: {})", conn.peer_uid());
                                 let metrics = Arc::clone(&metrics);
                                 let reconciler = Arc::clone(&reconciler);
-                                tokio::spawn(handle_connection(conn, metrics, reconciler));
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    handle_connection(conn, metrics, reconciler).await;
+                                });
                             }
                             Err(e) => {
                                 warn!("Authentication failed: {}", e);

@@ -69,8 +69,24 @@ pub async fn root() -> Response {
 /// SPA fallback: serve static assets under the WebUI directory, and fall back
 /// to `index.html` for client-side routes. Path traversal is rejected
 /// regardless of whether the WebUI is installed.
+///
+/// API and openapi routes (`/api/*`, `/openapi.json`, `/metrics`, `/health`,
+/// `/version`) are NEVER served as SPA shells — a typo in an API URL must
+/// 404, not silently render the WebUI HTML and confuse the client.
 pub async fn fallback(req: Request<Body>) -> Response {
     let path = req.uri().path();
+    // Reserved prefixes that the router's `.fallback` must not mask.
+    if path.starts_with("/api/")
+        || path == "/openapi.json"
+        || path == "/metrics"
+        || path == "/health"
+        || path == "/ready"
+        || path == "/live"
+        || path == "/version"
+        || path == "/build-info"
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut rel = PathBuf::new();
     for segment in path.split('/') {
         if segment.is_empty() {

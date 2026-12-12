@@ -8,6 +8,7 @@ use balansir_common::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// TOML shape for a desired-state config file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -78,6 +79,14 @@ pub struct RuleConfig {
     /// reload time via the DNS flow compiler.
     #[serde(default)]
     pub dst_domain: Option<String>,
+    /// Routing table for `action = "route"` (per-domain / per-egress routing).
+    /// Required with `route`; rejected with any other action.
+    #[serde(default)]
+    pub route_table: Option<u32>,
+    /// Firewall mark for `action = "mark"`. Required with `mark`; rejected
+    /// with any other action.
+    #[serde(default)]
+    pub fwmark: Option<u32>,
 }
 
 /// One driver entry in the config file.
@@ -105,13 +114,69 @@ impl ConfigDesiredProvider {
     }
 }
 
-fn parse_action(s: &str) -> ControlResult<Action> {
+/// Parse a config action into the semantic `Action`.
+///
+/// `route_table` / `fwmark` are required by (and only valid with) the matching
+/// `route` / `mark` action: a routing action whose table is missing would
+/// otherwise compile to a rule that marks traffic but routes it nowhere. Reject
+/// the mismatch at compile time so a reload is atomic (ADR-010).
+fn parse_action(s: &str, route_table: Option<u32>, fwmark: Option<u32>) -> ControlResult<Action> {
     let lower = s.to_ascii_lowercase();
     match lower.as_str() {
-        "allow" => Ok(Action::Allow),
-        "block" => Ok(Action::Block),
-        "reject" => Ok(Action::Reject),
-        "log" => Ok(Action::Log),
+        "allow" | "block" | "reject" | "log" => {
+            if route_table.is_some() {
+                return Err(ControlError::DesiredProvider(
+                    "route_table is only valid with action = \"route\"".into(),
+                ));
+            }
+            if fwmark.is_some() {
+                return Err(ControlError::DesiredProvider(
+                    "fwmark is only valid with action = \"mark\"".into(),
+                ));
+            }
+            Ok(match lower.as_str() {
+                "allow" => Action::Allow,
+                "block" => Action::Block,
+                "reject" => Action::Reject,
+                _ => Action::Log,
+            })
+        }
+        "route" => {
+            if fwmark.is_some() {
+                return Err(ControlError::DesiredProvider(
+                    "fwmark is only valid with action = \"mark\"".into(),
+                ));
+            }
+            let table = route_table.ok_or_else(|| {
+                ControlError::DesiredProvider(
+                    "action \"route\" requires route_table = <number>".into(),
+                )
+            })?;
+            // 0 = unspec, 255 = the kernel `local` table: neither is a valid
+            // egress target. Fail at reload, not at execution.
+            if table == 0 || table == 255 {
+                return Err(ControlError::DesiredProvider(format!(
+                    "route_table {table} is reserved (0 = unspec, 255 = local)"
+                )));
+            }
+            Ok(Action::Route { table })
+        }
+        "mark" => {
+            if route_table.is_some() {
+                return Err(ControlError::DesiredProvider(
+                    "route_table is only valid with action = \"route\"".into(),
+                ));
+            }
+            let fwmark = fwmark.ok_or_else(|| {
+                ControlError::DesiredProvider("action \"mark\" requires fwmark = <number>".into())
+            })?;
+            if fwmark == 0 {
+                return Err(ControlError::DesiredProvider(
+                    "fwmark 0 means unmarked".into(),
+                ));
+            }
+            Ok(Action::Mark { fwmark })
+        }
         _ => Err(ControlError::DesiredProvider(format!(
             "unknown action: {s}"
         ))),
@@ -211,7 +276,7 @@ impl TryFrom<DesiredConfig> for DesiredState {
                 };
                 Ok(DesiredRule {
                     id: r.id,
-                    action: parse_action(&r.action)?,
+                    action: parse_action(&r.action, r.route_table, r.fwmark)?,
                     priority: r.priority,
                     flow,
                 })
@@ -249,7 +314,7 @@ impl TryFrom<DesiredConfig> for DesiredState {
 
 #[async_trait]
 impl DesiredProvider for ConfigDesiredProvider {
-    async fn desired(&self) -> ControlResult<DesiredState> {
+    async fn desired(&self) -> ControlResult<Arc<DesiredState>> {
         let data = tokio::fs::read(&self.path).await.map_err(|e| {
             ControlError::DesiredProvider(format!("read {}: {e}", self.path.display()))
         })?;
@@ -261,7 +326,7 @@ impl DesiredProvider for ConfigDesiredProvider {
             ControlError::DesiredProvider(format!("parse {}: {e}", self.path.display()))
         })?;
 
-        DesiredState::try_from(config)
+        DesiredState::try_from(config).map(Arc::new)
     }
 }
 
@@ -272,7 +337,7 @@ pub struct MissingDesiredProvider;
 
 #[async_trait]
 impl DesiredProvider for MissingDesiredProvider {
-    async fn desired(&self) -> ControlResult<DesiredState> {
+    async fn desired(&self) -> ControlResult<Arc<DesiredState>> {
         Err(ControlError::DesiredProvider("no configured source".into()))
     }
 }
@@ -280,38 +345,42 @@ impl DesiredProvider for MissingDesiredProvider {
 /// In-memory desired state provider (used for tests and API overrides).
 #[derive(Debug, Clone)]
 pub struct MemoryDesiredProvider {
-    state: DesiredState,
+    state: Arc<DesiredState>,
 }
 
 impl MemoryDesiredProvider {
     pub fn new(state: DesiredState) -> Self {
-        Self { state }
+        Self {
+            state: Arc::new(state),
+        }
     }
 }
 
 #[async_trait]
 impl DesiredProvider for MemoryDesiredProvider {
-    async fn desired(&self) -> ControlResult<DesiredState> {
-        Ok(self.state.clone())
+    async fn desired(&self) -> ControlResult<Arc<DesiredState>> {
+        Ok(Arc::clone(&self.state))
     }
 }
 
 /// In-memory actual-state provider (used for tests and simulators).
 #[derive(Debug, Clone, Default)]
 pub struct MemoryStateProvider {
-    state: ActualState,
+    state: Arc<ActualState>,
 }
 
 impl MemoryStateProvider {
     pub fn new(state: ActualState) -> Self {
-        Self { state }
+        Self {
+            state: Arc::new(state),
+        }
     }
 }
 
 #[async_trait]
 impl StateProvider for MemoryStateProvider {
-    async fn actual(&self) -> ControlResult<ActualState> {
-        Ok(self.state.clone())
+    async fn actual(&self) -> ControlResult<Arc<ActualState>> {
+        Ok(Arc::clone(&self.state))
     }
 }
 
@@ -445,6 +514,58 @@ mod tests {
 
         let pass: DesiredConfig = toml::from_str("").unwrap();
         assert_eq!(pass.policy.empty_config_action, EmptyConfigAction::Pass);
+    }
+
+    /// M12: per-domain routing is expressible in the config — `action =
+    /// "route"` with a `route_table` compiles to `Action::Route`, and the
+    /// domain matcher is preserved for the DNS flow compiler to expand.
+    #[test]
+    fn route_action_compiles_with_table_and_domain() {
+        let toml = "[[rules]]\nid = 5\naction = \"route\"\nroute_table = 100\ndst_domain = \"api.example.com\"\npriority = 20\n";
+        let config: DesiredConfig = toml::from_str(toml).unwrap();
+        let state = DesiredState::try_from(config).unwrap();
+        assert_eq!(state.rules.len(), 1);
+        assert_eq!(state.rules[0].action, Action::Route { table: 100 });
+        assert_eq!(
+            state.rules[0].flow.as_ref().unwrap().dst_domain.as_deref(),
+            Some("api.example.com")
+        );
+    }
+
+    #[test]
+    fn mark_action_compiles_with_fwmark() {
+        let toml = "[[rules]]\nid = 6\naction = \"mark\"\nfwmark = 42\n";
+        let config: DesiredConfig = toml::from_str(toml).unwrap();
+        let state = DesiredState::try_from(config).unwrap();
+        assert_eq!(state.rules[0].action, Action::Mark { fwmark: 42 });
+    }
+
+    /// A routing action without a table (or a stray table on a non-routing
+    /// action) is a hard compile error — never a silently mis-scoped rule.
+    #[test]
+    fn route_action_requires_route_table() {
+        let missing = "[[rules]]\nid = 1\naction = \"route\"\n";
+        let config: DesiredConfig = toml::from_str(missing).unwrap();
+        assert!(DesiredState::try_from(config).is_err());
+
+        let stray = "[[rules]]\nid = 1\naction = \"block\"\nroute_table = 100\n";
+        let config: DesiredConfig = toml::from_str(stray).unwrap();
+        assert!(DesiredState::try_from(config).is_err());
+
+        let zero = "[[rules]]\nid = 1\naction = \"route\"\nroute_table = 0\n";
+        let config: DesiredConfig = toml::from_str(zero).unwrap();
+        assert!(DesiredState::try_from(config).is_err());
+
+        let local = "[[rules]]\nid = 1\naction = \"route\"\nroute_table = 255\n";
+        let config: DesiredConfig = toml::from_str(local).unwrap();
+        assert!(DesiredState::try_from(config).is_err());
+    }
+
+    #[test]
+    fn mark_action_requires_fwmark() {
+        let missing = "[[rules]]\nid = 1\naction = \"mark\"\n";
+        let config: DesiredConfig = toml::from_str(missing).unwrap();
+        assert!(DesiredState::try_from(config).is_err());
     }
 
     /// Strict compile (ADR-010): a misspelled or unsupported field inside a

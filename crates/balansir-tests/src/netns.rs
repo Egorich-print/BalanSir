@@ -365,4 +365,73 @@ mod tests {
             .args(["delete", "table", "inet", &table])
             .output();
     }
+
+    /// M12 privileged proof: `Action::Route { table }` installs BOTH the nft
+    /// fwmark classification rule and the `ip rule fwmark N lookup N` policy
+    /// entry, and `RemoveRule` tears the ip rule down again. Root-gated; run
+    /// with `sudo cargo test -p balansir-tests -- --ignored`.
+    #[test]
+    #[ignore]
+    fn test_route_installs_and_removes_ip_rule() {
+        if !is_root() {
+            eprintln!("Skipping: requires root/CAP_NET_ADMIN");
+            return;
+        }
+
+        use balansir_executor::iprule::{IpRuleBackend, IpRuleCliBackend};
+        use balansir_executor::nftables::NftablesBackend;
+        use balansir_executor::service::NftablesExecutor;
+
+        let table = format!("balansir_route_{}", std::process::id());
+        let backend = NftablesBackend::new(&table, "forward").unwrap();
+        backend.init().unwrap();
+        let executor = NftablesExecutor::new(backend).with_iprule(Box::new(IpRuleCliBackend));
+
+        // A high, unmistakable routing table so cleanup is unambiguous.
+        let route_table = 4242u32;
+        let mut request = make_request(Action::Route { table: route_table });
+        request.trace.policy_id = 11;
+
+        match futures::executor::block_on(executor.execute(&request)) {
+            ActionResult::Applied { .. } => {}
+            other => panic!("expected Applied, got {other:?}"),
+        }
+
+        assert!(
+            NftablesBackend::new(&table, "forward")
+                .unwrap()
+                .list_rules()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("balansir:11")),
+            "nft classification rule must be present"
+        );
+
+        let iprule = IpRuleCliBackend;
+        assert!(
+            futures::executor::block_on(iprule.has_rule(route_table, route_table)).unwrap(),
+            "ip rule fwmark {route_table} lookup {route_table} must be installed"
+        );
+
+        // RemoveRule tears down both the nft rule and the policy-routing entry.
+        futures::executor::block_on(executor.remove_rule(11)).unwrap();
+        assert!(
+            !futures::executor::block_on(iprule.has_rule(route_table, route_table)).unwrap(),
+            "ip rule must be removed by RemoveRule"
+        );
+
+        let _ = std::process::Command::new("nft")
+            .args(["delete", "table", "inet", &table])
+            .output();
+        let _ = std::process::Command::new("ip")
+            .args([
+                "rule",
+                "del",
+                "fwmark",
+                &route_table.to_string(),
+                "lookup",
+                &route_table.to_string(),
+            ])
+            .output();
+    }
 }

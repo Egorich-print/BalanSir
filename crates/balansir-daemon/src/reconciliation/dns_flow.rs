@@ -218,4 +218,26 @@ mod tests {
             .compile_rule(&rule(6, Some("missing.example.com")))
             .is_empty());
     }
+
+    /// M12 per-domain routing: a `Route { table }` action survives domain
+    /// expansion, so `dst_domain + route_table` compiles to per-IP route rules
+    /// the executor can turn into fwmark + `ip rule` policy routing.
+    #[test]
+    fn route_action_survives_domain_expansion() {
+        let registry = DnsRegistry::new();
+        registry.insert("api.example.com", vec!["203.0.113.5".parse().unwrap()]);
+        let compiler = FlowCompiler::new(registry);
+
+        let mut route_rule = rule(9, Some("api.example.com"));
+        route_rule.action = Action::Route { table: 100 };
+
+        let out = compiler.compile_rule(&route_rule);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].action, Action::Route { table: 100 });
+        assert_eq!(
+            out[0].flow.as_ref().unwrap().dst_ip.unwrap().to_string(),
+            "203.0.113.5"
+        );
+        assert!(out[0].flow.as_ref().unwrap().dst_domain.is_none());
+    }
 }

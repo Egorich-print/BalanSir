@@ -81,6 +81,11 @@ pub struct XrayEndpoint {
     pub priority: i32,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Multi-VPN (M12): domains routed through *this* endpoint when
+    /// `multi_outbound` is on. Ignored in single-active mode (which uses the
+    /// global `geo_domains`).
+    #[serde(default)]
+    pub geo_domains: Vec<String>,
 }
 
 impl XrayEndpoint {
@@ -96,7 +101,7 @@ impl XrayEndpoint {
             name: Some(self.name.clone()),
             socks_port: self.socks_port.unwrap_or(fallback_socks),
             http_port: self.http_port.unwrap_or(fallback_http),
-            geo_domains: Vec::new(),
+            geo_domains: self.geo_domains.clone(),
         }
     }
 }
@@ -113,6 +118,11 @@ pub struct XrayToml {
     /// traffic goes direct. Empty = everything proxied goes through the VPN.
     #[serde(default)]
     pub geo_domains: Vec<String>,
+    /// Multi-VPN (M12): run every enabled endpoint concurrently in ONE xray
+    /// process (one outbound per endpoint) and route each endpoint's
+    /// `geo_domains` to it. Default off (single-active + failover).
+    #[serde(default)]
+    pub multi_outbound: bool,
     #[serde(default)]
     pub profiles: Vec<XrayEndpoint>,
 }
@@ -128,6 +138,14 @@ impl XrayToml {
         for profile in &self.profiles {
             if profile.name.trim().is_empty() {
                 return Err("xray profile name must not be empty".into());
+            }
+            // In multi-outbound mode the profile name is the xray outbound tag,
+            // so it must not collide with the generator's reserved tags.
+            if self.multi_outbound && matches!(profile.name.as_str(), "direct" | "blocked") {
+                return Err(format!(
+                    "xray profile name '{}' is reserved in multi_outbound mode",
+                    profile.name
+                ));
             }
             if !names.insert(profile.name.clone()) {
                 return Err(format!("duplicate xray profile name '{}'", profile.name));
@@ -210,7 +228,8 @@ fn next_enabled(current: &Option<String>, enabled: &[String]) -> Option<String> 
 
 /// Builds the component driver for one endpoint. Injected so tests can use a
 /// deterministic fake driver instead of spawning real xray processes.
-type EndpointStarter = Arc<dyn Fn(XrayConfig) -> Box<dyn ComponentDriver + Send> + Send + Sync>;
+type EndpointStarter =
+    Arc<dyn Fn(XrayConfig, Option<String>) -> Box<dyn ComponentDriver + Send> + Send + Sync>;
 
 /// Bounded restart/recovery guard for the active driver (ADR-033 L2).
 /// Deliberately *not* a circuit breaker and *not* part of the pool health
@@ -387,6 +406,9 @@ pub struct XrayManager {
     /// Split-tunnel domains (geo-spoofing): proxied traffic to these domains
     /// goes through the active outbound; everything else goes direct.
     geo_domains: Vec<String>,
+    /// Multi-VPN (M12): run all enabled endpoints in one process with
+    /// per-endpoint domain routing instead of single-active + failover.
+    multi_outbound: bool,
     paused: Arc<AtomicBool>,
     pinned: Arc<RwLock<Option<String>>>,
     wake: Arc<Notify>,
@@ -409,6 +431,9 @@ pub struct XrayManager {
     last_error: RwLock<Option<String>>,
     switch_reason: RwLock<Option<String>>,
     last_switch_ms: RwLock<i64>,
+    /// Fingerprint of the multi-outbound topology currently applied. A change
+    /// (health transition or config edit) triggers exactly one rebuild/restart.
+    multi_applied_fingerprint: RwLock<Option<u64>>,
     driver: RwLock<Option<Box<dyn ComponentDriver + Send>>>,
     starter: EndpointStarter,
     /// L2 bounded restart/recovery guard for the active driver (ADR-033).
@@ -425,7 +450,14 @@ pub struct XrayManager {
 
 impl XrayManager {
     fn default_starter() -> EndpointStarter {
-        Arc::new(|config| Box::new(XrayDriver::new(balansir_common::DriverId::Xray, config)))
+        Arc::new(|config, prebuilt| match prebuilt {
+            Some(rendered) => Box::new(XrayDriver::new_prebuilt(
+                balansir_common::DriverId::Xray,
+                config,
+                rendered,
+            )),
+            None => Box::new(XrayDriver::new(balansir_common::DriverId::Xray, config)),
+        })
     }
 
     /// Build the manager from a validated Xray TOML file. All endpoints are
@@ -457,6 +489,7 @@ impl XrayManager {
             http_port: xray_cfg.http_port.unwrap_or(10809),
             failover_threshold: xray_cfg.failover_threshold.unwrap_or(3).max(1),
             geo_domains: xray_cfg.geo_domains.clone(),
+            multi_outbound: xray_cfg.multi_outbound,
             paused: Arc::new(AtomicBool::new(false)),
             pinned: Arc::new(RwLock::new(None)),
             wake: Arc::new(Notify::new()),
@@ -475,6 +508,7 @@ impl XrayManager {
             last_error: RwLock::new(None),
             switch_reason: RwLock::new(None),
             last_switch_ms: RwLock::new(0),
+            multi_applied_fingerprint: RwLock::new(None),
             driver: RwLock::new(None),
             starter,
             l2: RwLock::new(L2Recovery::new(L2RecoveryConfig::default())),
@@ -539,7 +573,7 @@ impl XrayManager {
 
     async fn start_endpoint(&self, idx: usize) -> Result<(), String> {
         let config = self.endpoint_config(idx);
-        let mut driver = (self.starter)(config);
+        let mut driver = (self.starter)(config, None);
         driver.start().await.map_err(|e| e.to_string())?;
         *self.driver.write().await = Some(driver);
         *self.active.write().await = Some(idx);
@@ -564,7 +598,7 @@ impl XrayManager {
         label: String,
         reason: String,
     ) -> Result<(), String> {
-        let mut driver = (self.starter)(config);
+        let mut driver = (self.starter)(config, None);
         driver.start().await.map_err(|e| e.to_string())?;
         *self.driver.write().await = Some(driver);
         *self.active.write().await = None;
@@ -611,11 +645,170 @@ impl XrayManager {
         self.endpoints.iter().position(|e| e.name == name)
     }
 
+    /// Multi-VPN: build one xray config carrying every enabled endpoint as its
+    /// own outbound (tag = endpoint name) and route each healthy endpoint's
+    /// `geo_domains` to that outbound; an unhealthy endpoint's domains fall
+    /// back to `direct`. Rebuilds/restarts only when the rendered topology
+    /// changes (a health transition or a config edit) — idempotent otherwise.
+    async fn ensure_multi_running(&self) -> Result<(), String> {
+        const LABEL: &str = "multi-outbound";
+
+        // Per-outbound health: probe each enabled endpoint's remote
+        // reachability and feed the shared trackers (single mode feeds these
+        // from driver liveness instead).
+        self.probe_multi_health().await;
+
+        let healthy: Vec<bool> = {
+            let paths = self.paths.read().await;
+            (0..self.endpoints.len())
+                .map(|i| self.endpoints[i].enabled && paths[i].state() != PathState::Failing)
+                .collect()
+        };
+
+        let (outbounds, routes) = self.multi_topology(&healthy);
+        if outbounds.is_empty() {
+            return Err("multi_outbound: no enabled Xray endpoints configured".into());
+        }
+        let rendered = crate::xray_multi::generate_multi_outbound_config(
+            &outbounds,
+            &routes,
+            "direct",
+            self.socks_port,
+            self.http_port,
+        )?;
+        let fingerprint = fnv1a(rendered.as_bytes());
+
+        let running = self.driver.read().await.is_some();
+        let applied = *self.multi_applied_fingerprint.read().await;
+        if running && applied == Some(fingerprint) {
+            return Ok(());
+        }
+        // An exhausted L2 budget must not spin: the same topology stays
+        // stopped (traffic direct) until the topology actually changes.
+        if applied == Some(fingerprint)
+            && self.l2_exhausted_label.read().await.as_deref() == Some(LABEL)
+        {
+            return Ok(());
+        }
+
+        let representative = outbounds[0].config.clone();
+        self.start_multi_config(rendered, representative, LABEL.to_string())
+            .await?;
+        *self.multi_applied_fingerprint.write().await = Some(fingerprint);
+        Ok(())
+    }
+
+    /// Probe every enabled endpoint's remote reachability and feed the shared
+    /// per-endpoint `PathHealth` trackers (and the latency view).
+    async fn probe_multi_health(&self) {
+        let mut probes = Vec::new();
+        for (i, e) in self.endpoints.iter().enumerate() {
+            if !e.enabled {
+                continue;
+            }
+            let server = e.server.clone();
+            let port = e.port;
+            probes.push(tokio::spawn(async move {
+                (
+                    i,
+                    measure_latency_ms(&server, port, std::time::Duration::from_secs(3)).await,
+                )
+            }));
+        }
+        // Join all probes before taking any lock, so a slow (up to 3 s) probe
+        // never blocks readers of `latency`/`paths`.
+        let mut results = Vec::with_capacity(probes.len());
+        for probe in probes {
+            if let Ok((i, v)) = probe.await {
+                results.push((i, v));
+            }
+        }
+        let mut lat = self.latency.write().await;
+        let mut paths = self.paths.write().await;
+        for (i, v) in results {
+            lat[i] = v;
+            let sample = if v.is_some() {
+                PathSample::healthy()
+            } else {
+                PathSample::failure()
+            };
+            paths[i].observe(sample);
+        }
+    }
+
+    /// Compute the multi-outbound topology from the current enabled + healthy
+    /// state. `healthy[i]` is per endpoint index; an unhealthy endpoint keeps
+    /// its outbound (cheap recovery) but is not a route target.
+    fn multi_topology(
+        &self,
+        healthy: &[bool],
+    ) -> (
+        Vec<crate::xray_multi::OutboundProfile>,
+        Vec<crate::xray_multi::DomainRoute>,
+    ) {
+        let mut outbounds = Vec::new();
+        let mut routes = Vec::new();
+        for &idx in &self.enabled_indices() {
+            let ep = &self.endpoints[idx];
+            let tag = ep.name.clone();
+            if healthy[idx] && !ep.geo_domains.is_empty() {
+                routes.push(crate::xray_multi::DomainRoute {
+                    domains: ep.geo_domains.clone(),
+                    outbound_tag: tag.clone(),
+                });
+            }
+            outbounds.push(crate::xray_multi::OutboundProfile {
+                tag,
+                config: ep.into_config(self.socks_port, self.http_port),
+            });
+        }
+        (outbounds, routes)
+    }
+
+    /// Start a single driver running a pre-rendered multi-outbound config.
+    async fn start_multi_config(
+        &self,
+        rendered: String,
+        representative: XrayConfig,
+        label: String,
+    ) -> Result<(), String> {
+        self.stop_driver().await;
+        let mut driver = (self.starter)(representative, Some(rendered));
+        driver.start().await.map_err(|e| e.to_string())?;
+        *self.driver.write().await = Some(driver);
+        *self.active.write().await = None;
+        *self.pool_label.write().await = Some(label.clone());
+        // A multi-outbound process is one runtime, not a selection; supervise
+        // it with the L2 watchdog (same path as a pool-driven runtime).
+        *self.pool_driven.write().await = true;
+        *self.l2_exhausted_label.write().await = None;
+        *self.switch_reason.write().await = Some("multi-outbound".into());
+        *self.last_switch_ms.write().await = now_ms();
+        self.started_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.l2.write().await.on_start(now_ms());
+        let _ = self.events.send(SubsystemEvent::XrayStarted {
+            profile: label.clone(),
+        });
+        info!(
+            "Xray: {label} started ({} endpoints)",
+            self.enabled_indices().len()
+        );
+        Ok(())
+    }
+
     /// Ensure an endpoint is running. Priority: VPN pool selection (if set —
     /// the pool is authoritative), then operator pin, then preferred
     /// (priority-ordered) endpoint. When the pool is driving and selects "no
     /// profile", the proxy is stopped (traffic stays direct).
     async fn ensure_running(&self) -> Result<(), String> {
+        // Multi-VPN: one process carries all enabled endpoints; selection and
+        // per-endpoint failover do not apply (the single process is supervised
+        // by the L2 watchdog).
+        if self.multi_outbound {
+            return self.ensure_multi_running().await;
+        }
+
         let pool_profile = self.pool_profile.read().await.clone();
         let pool_driven = *self.pool_driven.read().await;
         let pinned_name = self.pinned.read().await.clone();
@@ -973,7 +1166,12 @@ impl XrayManager {
             }
             // Latency observability is independent of driver state (still useful
             // when paused so the operator can compare endpoint paths).
-            self.probe_latencies().await;
+            // Multi mode probes per-endpoint reachability inside
+            // `ensure_multi_running` (which also feeds the health trackers);
+            // probing again here would double the network work.
+            if !self.multi_outbound {
+                self.probe_latencies().await;
+            }
 
             let snapshot = self.observe_snapshot().await;
             self.snapshot
@@ -986,10 +1184,20 @@ impl XrayManager {
 }
 
 fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    // Monotonic: backoff/grace windows are deltas and must survive the Pi's
+    // missing RTC (boots at 0) and later NTP steps.
+    balansir_common::time::monotonic_now_ms()
+}
+
+/// Stable FNV-1a 64-bit hash, used to fingerprint the applied multi-outbound
+/// topology so an unchanged config/health set is not restarted.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// Best-effort TCP connect latency to `server:port` in milliseconds. Returns
@@ -1135,11 +1343,213 @@ priority = 20
         assert_eq!(snap.profiles[1].latency_ms, None);
     }
 
+    /// Multi-VPN config with endpoints on the given host:port. `a_port` is
+    /// reachable in tests (a live listener); `b_port` can be a closed port to
+    /// exercise per-outbound failover.
+    fn multi_toml(a_port: u16, b_port: u16) -> XrayToml {
+        toml::from_str(&format!(
+            r#"
+multi_outbound = true
+socks_port = 11080
+http_port = 11081
+failover_threshold = 2
+
+[[profiles]]
+name = "jp-1"
+server = "127.0.0.1"
+port = {a_port}
+uuid = "11111111-2222-3333-4444-555555555555"
+geo_domains = ["api.jp.example.com"]
+
+[[profiles]]
+name = "us-2"
+server = "127.0.0.1"
+port = {b_port}
+uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+geo_domains = ["api.us.example.com"]
+
+[[profiles]]
+name = "idle-3"
+server = "127.0.0.1"
+port = {a_port}
+uuid = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"
+"#
+        ))
+        .expect("valid toml")
+    }
+
+    /// A port with nothing listening on it (bind then drop).
+    async fn closed_port() -> u16 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    /// Starter that records the prebuilt (multi-outbound) JSON it is handed.
+    fn capturing_starter() -> (
+        EndpointStarter,
+        std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    ) {
+        let captured: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap = std::sync::Arc::clone(&captured);
+        let health = FakeDriverHealth(std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+            FAKE_HEALTHY,
+        )));
+        let starter: EndpointStarter = std::sync::Arc::new(move |_config, prebuilt| {
+            cap.lock().unwrap().push(prebuilt);
+            Box::new(FakeXrayDriver {
+                health: health.clone(),
+                started: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            })
+        });
+        (starter, captured)
+    }
+
+    /// Multi-VPN: one process with all enabled endpoints as tagged outbounds,
+    /// each healthy endpoint's domains routed to its tag; idempotent across
+    /// ticks while health is stable.
+    #[tokio::test]
+    async fn multi_outbound_starts_one_process_with_all_outbounds_and_routes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cfg = multi_toml(port, port);
+        let (starter, captured) = capturing_starter();
+        let manager = XrayManager::from_toml_with_starter(
+            &cfg,
+            SharedSubsystemSnapshot::new(),
+            broadcast::channel(16).0,
+            starter,
+        )
+        .expect("valid");
+
+        manager.ensure_running().await.expect("multi start");
+
+        {
+            let captured = captured.lock().unwrap();
+            assert_eq!(captured.len(), 1, "exactly one driver start");
+            let rendered = captured[0]
+                .as_ref()
+                .expect("prebuilt config must be passed to the starter")
+                .clone();
+            let json: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+
+            let tags: Vec<&str> = json["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o["tag"].as_str().unwrap())
+                .collect();
+            assert!(
+                tags.contains(&"jp-1") && tags.contains(&"us-2") && tags.contains(&"idle-3"),
+                "all enabled endpoints are outbounds: {tags:?}"
+            );
+
+            let rules = json["routing"]["rules"].as_array().unwrap();
+            let jp = rules
+                .iter()
+                .find(|r| r["domain"] == serde_json::json!(["api.jp.example.com"]))
+                .expect("jp route");
+            assert_eq!(jp["outboundTag"], "jp-1");
+            let us = rules
+                .iter()
+                .find(|r| r["domain"] == serde_json::json!(["api.us.example.com"]))
+                .expect("us route");
+            assert_eq!(us["outboundTag"], "us-2");
+            // An endpoint without domains still exists but is not a route target.
+            assert!(rules.iter().all(|r| r["outboundTag"] != "idle-3"));
+        }
+
+        // Idempotent: a second tick with stable health does not restart.
+        manager.ensure_running().await.unwrap();
+        assert_eq!(captured.lock().unwrap().len(), 1);
+    }
+
+    /// Per-outbound failover: an endpoint whose remote stops answering goes
+    /// Failing after the hysteresis threshold and drops out of the routing
+    /// (its domains fall back to `direct`), triggering exactly one rebuild.
+    #[tokio::test]
+    async fn multi_outbound_fails_over_a_dead_endpoint() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let alive = listener.local_addr().unwrap().port();
+        let dead = closed_port().await;
+        // failover_threshold = 2 → the second failed probe marks it Failing.
+        let cfg = multi_toml(alive, dead);
+        let (starter, captured) = capturing_starter();
+        let manager = XrayManager::from_toml_with_starter(
+            &cfg,
+            SharedSubsystemSnapshot::new(),
+            broadcast::channel(16).0,
+            starter,
+        )
+        .expect("valid");
+
+        // Tick 1: us-2 has one failure — still a route target.
+        manager.ensure_running().await.unwrap();
+        {
+            let captured = captured.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            let json: serde_json::Value =
+                serde_json::from_str(captured[0].as_ref().unwrap()).unwrap();
+            let rules = json["routing"]["rules"].as_array().unwrap();
+            assert!(rules
+                .iter()
+                .any(|r| r["outboundTag"] == "us-2" && r["domain"].is_array()));
+        }
+
+        // Tick 2: us-2 reaches Failing → its route is dropped, rebuild once.
+        manager.ensure_running().await.unwrap();
+        {
+            let captured = captured.lock().unwrap();
+            assert_eq!(captured.len(), 2, "health change rebuilt the config once");
+            let json: serde_json::Value =
+                serde_json::from_str(captured[1].as_ref().unwrap()).unwrap();
+            let rules = json["routing"]["rules"].as_array().unwrap();
+            assert!(
+                rules.iter().all(|r| r["outboundTag"] != "us-2"),
+                "dead endpoint must not be a route target"
+            );
+            assert!(rules
+                .iter()
+                .any(|r| r["outboundTag"] == "jp-1" && r["domain"].is_array()));
+            // The outbound itself stays (cheap recovery when it comes back).
+            let tags: Vec<&str> = json["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o["tag"].as_str().unwrap())
+                .collect();
+            assert!(tags.contains(&"us-2"));
+        }
+    }
+
+    #[test]
+    fn multi_outbound_rejects_reserved_profile_name() {
+        let mut cfg = multi_toml(1, 1);
+        cfg.profiles[0].name = "direct".into();
+        assert!(cfg.validate().is_err(), "reserved tag must be rejected");
+    }
+
+    #[tokio::test]
+    async fn multi_outbound_with_no_enabled_endpoints_errors() {
+        let mut cfg = multi_toml(1, 1);
+        for p in &mut cfg.profiles {
+            p.enabled = false;
+        }
+        let (starter, _cap) = capturing_starter();
+        let manager = XrayManager::from_toml_with_starter(
+            &cfg,
+            SharedSubsystemSnapshot::new(),
+            broadcast::channel(16).0,
+            starter,
+        )
+        .expect("valid");
+        assert!(manager.ensure_running().await.is_err());
+    }
+
     /// Deterministic fake driver health signal, shared with the test so a
     /// pass can flip the endpoint's health without recreating the driver.
     #[derive(Clone)]
     struct FakeDriverHealth(std::sync::Arc<std::sync::atomic::AtomicU8>);
-
     const FAKE_HEALTHY: u8 = 1;
     const FAKE_UNHEALTHY: u8 = 0;
     const FAKE_DEGRADED: u8 = 2;
@@ -1191,7 +1601,7 @@ priority = 20
     ) -> EndpointStarter {
         let health = health.clone();
         let started = std::sync::Arc::clone(started);
-        std::sync::Arc::new(move |_config| {
+        std::sync::Arc::new(move |_config, _prebuilt| {
             Box::new(FakeXrayDriver {
                 health: health.clone(),
                 started: std::sync::Arc::clone(&started),
