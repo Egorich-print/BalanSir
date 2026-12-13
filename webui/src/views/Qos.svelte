@@ -124,7 +124,7 @@
 <section class="apply">
   <h3>Apply shaping</h3>
   <div class="row">
-    <input placeholder="interface (e.g. eth0)" bind:value={interfaceName} />
+    <input placeholder="interface (e.g. your WAN interface)" bind:value={interfaceName} />
     <select bind:value={kind}>
       <option value="fq_codel">fq_codel</option>
       <option value="cake">CAKE (if available)</option>
@@ -224,40 +224,41 @@
 </section>
 
 <style>
-  h2 { color: #4ecdc4; font-size: 1.05rem; }
+  h2 { color: var(--accent); font-size: 1.05rem; }
   .status-bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
-  .reason { color: #a8b6cc; font-size: 0.85rem; }
-  .caps { background: #16213e; border: 1px solid #0f3460; border-radius: 12px; padding: 14px; margin-bottom: 14px; }
-  .caps h3 { margin: 0 0 8px; color: #7a8aa5; font-size: 0.8rem; text-transform: uppercase; }
+  .reason { color: var(--text); font-size: 0.85rem; }
+  .caps { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; margin-bottom: 14px; }
+  .caps h3 { margin: 0 0 8px; color: var(--text-muted); font-size: 0.8rem; text-transform: uppercase; }
   .cap-grid { display: flex; flex-wrap: wrap; gap: 8px; }
   .cap { font-size: 0.78rem; padding: 3px 8px; border-radius: 6px; }
-  .cap.yes { background: #123b2a; color: #4cd07d; }
+  .cap.yes { background: var(--ok-bg); color: var(--ok); }
   .cap.no { background: #2a2222; color: #8a6a6a; }
-  .apply { background: #16213e; border: 1px solid #0f3460; border-radius: 12px; padding: 14px; margin-bottom: 14px; }
-  .apply h3 { margin: 0 0 10px; color: #4ecdc4; font-size: 0.95rem; }
+  .apply { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; margin-bottom: 14px; }
+  .apply h3 { margin: 0 0 10px; color: var(--accent); font-size: 0.95rem; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; }
   input, select {
-    background: #0f1524; color: #e8ecf4; border: 1px solid #1f2a44;
-    border-radius: 6px; padding: 8px 10px; font-size: 0.85rem;
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: var(--radius-sm); padding: 8px 10px; font-size: 0.85rem;
   }
+  input:focus-visible, select:focus-visible { box-shadow: var(--focus); }
   button {
-    background: #4ecdc4; color: #0f1524; border: none; border-radius: 6px;
+    background: var(--accent); color: var(--bg); border: none; border-radius: var(--radius-sm);
     padding: 8px 16px; font-weight: 700; cursor: pointer;
   }
   button:disabled { opacity: 0.5; cursor: default; }
-  button.ghost { background: #1f2a44; color: #9fb0cc; }
-  .notice { color: #4cd07d; font-size: 0.85rem; margin: 8px 0 0; }
-  .err { color: #ff6b6b; font-size: 0.85rem; }
+  button.ghost { background: var(--bg-card-hover); color: var(--text-muted); }
+  .notice { color: var(--ok); font-size: 0.85rem; margin: 8px 0 0; }
+  .err { color: var(--bad); font-size: 0.85rem; }
   .tables { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
   @media (max-width: 900px) { .tables { grid-template-columns: 1fr; } }
-  .table-card { background: #16213e; border: 1px solid #0f3460; border-radius: 12px; padding: 14px; overflow-x: auto; }
-  .table-card h3 { margin: 0 0 10px; color: #4ecdc4; font-size: 0.9rem; }
+  .table-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; overflow-x: auto; }
+  .table-card h3 { margin: 0 0 10px; color: var(--accent); font-size: 0.9rem; }
   table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
-  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid #0f3460; white-space: nowrap; }
-  th { color: #7a8aa5; font-size: 0.72rem; text-transform: uppercase; }
-  .empty { color: #5a6a85; font-size: 0.85rem; }
-  .link { background: none; border: none; color: #4cc9f0; text-decoration: underline; cursor: pointer; font-size: 0.8rem; padding: 0; }
-  .saturate { background: #3d1f1f; color: #ff8a8a; font-weight: 700; font-size: 0.75rem; padding: 2px 8px; border-radius: 8px; cursor: help; }
-  .warn { color: #e8a44c; font-size: 0.75rem; font-weight: 700; }
-  .ok { color: #4cd07d; font-size: 0.75rem; font-weight: 700; }
+  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { color: var(--text-muted); font-size: 0.72rem; text-transform: uppercase; }
+  .empty { color: var(--text-faint); font-size: 0.85rem; }
+  .link { background: none; border: none; color: var(--info); text-decoration: underline; cursor: pointer; font-size: 0.8rem; padding: 0; }
+  .saturate { background: var(--bad-bg); color: var(--bad); font-weight: 700; font-size: 0.75rem; padding: 2px 8px; border-radius: 8px; cursor: help; }
+  .warn { color: var(--warn); font-size: 0.75rem; font-weight: 700; }
+  .ok { color: var(--ok); font-size: 0.75rem; font-weight: 700; }
 </style>

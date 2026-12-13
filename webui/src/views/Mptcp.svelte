@@ -123,27 +123,27 @@
 
 <style>
   .panel { padding: 4px 0; }
-  h2 { color: #4ecdc4; font-size: 1.05rem; }
-  h3 { margin: 16px 0 8px; font-size: 0.95rem; color: #e8ecf4; }
-  .muted { color: #888; }
+  h2 { color: var(--accent); font-size: 1.05rem; }
+  h3 { margin: 16px 0 8px; font-size: 0.95rem; color: var(--text); }
+  .muted { color: var(--text-muted); }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 10px 0; }
-  .stat { background: #0f3460; border-radius: 8px; padding: 10px; }
-  .stat span { display: block; font-size: 0.8em; color: #888; margin-bottom: 4px; }
+  .stat { background: var(--border); border-radius: 8px; padding: 10px; }
+  .stat span { display: block; font-size: 0.8em; color: var(--text-muted); margin-bottom: 4px; }
   .stat b { font-size: 1.15em; }
   .actions { margin: 10px 0; }
   .actions button, .add button {
-    background: #0f3460; color: #e8ecf4; border: 1px solid #1f2a44;
+    background: var(--border); color: var(--text); border: 1px solid var(--border);
     border-radius: 6px; padding: 7px 14px; cursor: pointer;
   }
   .actions button:disabled, .add button:disabled { opacity: 0.5; cursor: default; }
   table { width: 100%; border-collapse: collapse; font-size: 0.88em; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #1f2a44; }
-  th { color: #7a8aa5; font-weight: 600; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--text-muted); font-weight: 600; }
   .add { display: flex; gap: 8px; margin-top: 10px; }
   .add input {
-    flex: 1; background: #0f1a30; color: #e8ecf4; border: 1px solid #1f2a44;
+    flex: 1; background: #0f1a30; color: var(--text); border: 1px solid var(--border);
     border-radius: 6px; padding: 7px 10px;
   }
-  .notice { color: #4ecdc4; font-size: 0.9em; }
+  .notice { color: var(--accent); font-size: 0.9em; }
   .error { color: #ff8a80; }
 </style>

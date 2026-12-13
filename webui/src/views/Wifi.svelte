@@ -151,27 +151,27 @@
 
 <style>
   .panel { padding: 4px 0; }
-  h2 { color: #4ecdc4; font-size: 1.05rem; }
-  h3 { margin: 16px 0 8px; font-size: 0.95rem; color: #e8ecf4; }
-  .muted { color: #888; }
+  h2 { color: var(--accent); font-size: 1.05rem; }
+  h3 { margin: 16px 0 8px; font-size: 0.95rem; color: var(--text); }
+  .muted { color: var(--text-muted); }
   .small { font-size: 0.85em; }
   .iface { display: flex; align-items: center; gap: 10px; padding: 6px 0; }
   .name { font-weight: 600; }
   .controls { display: flex; gap: 10px; align-items: center; margin: 10px 0; flex-wrap: wrap; }
-  .controls label, .connect label { display: flex; flex-direction: column; gap: 4px; font-size: 0.85em; color: #7a8aa5; }
+  .controls label, .connect label { display: flex; flex-direction: column; gap: 4px; font-size: 0.85em; color: var(--text-muted); }
   .controls select, .connect input, .connect select {
-    background: #0f1a30; color: #e8ecf4; border: 1px solid #1f2a44;
+    background: #0f1a30; color: var(--text); border: 1px solid var(--border);
     border-radius: 6px; padding: 7px 10px; min-width: 200px;
   }
   button {
-    background: #0f3460; color: #e8ecf4; border: 1px solid #1f2a44;
+    background: var(--border); color: var(--text); border: 1px solid var(--border);
     border-radius: 6px; padding: 7px 14px; cursor: pointer;
   }
   button:disabled { opacity: 0.5; cursor: default; }
   .connect { display: flex; flex-direction: column; gap: 10px; max-width: 340px; }
   .nets { width: 100%; border-collapse: collapse; font-size: 0.88em; }
-  .nets th, .nets td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #1f2a44; }
-  .nets th { color: #7a8aa5; font-weight: 600; }
-  .notice { color: #4ecdc4; font-size: 0.9em; }
+  .nets th, .nets td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  .nets th { color: var(--text-muted); font-weight: 600; }
+  .notice { color: var(--accent); font-size: 0.9em; }
   .error { color: #ff8a80; }
 </style>

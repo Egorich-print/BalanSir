@@ -100,7 +100,7 @@
         >{exitNodeEnabled ? '✓ Exit node ACTIVE' : 'Enable exit node'}</button>
         {#if exitNodeError}<span class="err">{exitNodeError}</span>{/if}
       </div>
-      <p class="hint">Advertises this device as a Tailscale exit node. Tailnet traffic exits through eth0 with NAT and B4/DPI policy.</p>
+      <p class="hint">Advertises this device as a Tailscale exit node. Tailnet traffic exits through the gateway's egress interface with NAT and B4/DPI policy.</p>
     </section>
 
     <section class="controls">
@@ -159,28 +159,28 @@
 {/if}
 
 <style>
-  h2 { color: #4ecdc4; font-size: 1.05rem; }
+  h2 { color: var(--accent); font-size: 1.05rem; }
   .status-bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
-  .reason { color: #a8b6cc; font-size: 0.85rem; }
-  .info, .controls, .peers { background: #16213e; border: 1px solid #0f3460; border-radius: 12px; padding: 14px; margin-bottom: 14px; }
-  .info h3, .controls h3, .peers h3 { margin: 0 0 10px; color: #4ecdc4; font-size: 0.9rem; }
-  .kv { display: flex; justify-content: space-between; padding: 5px 0; border-bottom: 1px solid #0f3460; font-size: 0.88rem; }
-  .kv span { color: #7a8aa5; }
-  .summary { color: #a8b6cc; font-size: 0.85rem; margin: 10px 0 0; }
+  .reason { color: var(--text); font-size: 0.85rem; }
+  .info, .controls, .peers { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; margin-bottom: 14px; }
+  .info h3, .controls h3, .peers h3 { margin: 0 0 10px; color: var(--accent); font-size: 0.9rem; }
+  .kv { display: flex; justify-content: space-between; padding: 5px 0; border-bottom: 1px solid var(--border); font-size: 0.88rem; }
+  .kv span { color: var(--text-muted); }
+  .summary { color: var(--text); font-size: 0.85rem; margin: 10px 0 0; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; align-items: center; }
-  input { background: #0f1524; color: #e8ecf4; border: 1px solid #1f2a44; border-radius: 6px; padding: 8px 10px; font-size: 0.85rem; flex: 1; min-width: 200px; }
-  label { color: #a8b6cc; font-size: 0.85rem; }
-  button { background: #4ecdc4; color: #0f1524; border: none; border-radius: 6px; padding: 8px 16px; font-weight: 700; cursor: pointer; }
-  button.ghost { background: #1f2a44; color: #9fb0cc; }
+  input { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px; font-size: 0.85rem; flex: 1; min-width: 200px; }
+  label { color: var(--text); font-size: 0.85rem; }
+  button { background: var(--accent); color: var(--bg); border: none; border-radius: var(--radius-sm); padding: 8px 16px; font-weight: 700; cursor: pointer; }
+  button.ghost { background: var(--bg-card-hover); color: var(--text-muted); }
   button:disabled { opacity: 0.5; cursor: default; }
-  .notice { color: #4cd07d; font-size: 0.85rem; margin: 4px 0 0; }
-  .err { color: #ff6b6b; font-size: 0.85rem; }
-  .empty { color: #5a6a85; font-size: 0.85rem; }
+  .notice { color: var(--ok); font-size: 0.85rem; margin: 4px 0 0; }
+  .err { color: var(--bad); font-size: 0.85rem; }
+  .empty { color: var(--text-faint); font-size: 0.85rem; }
   .peers table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
-  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid #0f3460; white-space: nowrap; }
-  th { color: #7a8aa5; font-size: 0.72rem; text-transform: uppercase; }
+  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { color: var(--text-muted); font-size: 0.72rem; text-transform: uppercase; }
   .addr-cell { max-width: 300px; overflow-x: auto; }
-  .addr { display: inline-block; margin: 2px 4px 0 0; background: #0f1524; border-radius: 4px; padding: 1px 6px; font-size: 0.76rem; }
-  .tag { background: #12344a; color: #4cc9f0; border-radius: 4px; padding: 1px 6px; font-size: 0.72rem; margin-left: 6px; }
-  .sub { color: #5a6a85; font-size: 0.78rem; }
+  .addr { display: inline-block; margin: 2px 4px 0 0; background: var(--bg); border-radius: 4px; padding: 1px 6px; font-size: 0.76rem; }
+  .tag { background: var(--info-bg); color: var(--info); border-radius: 4px; padding: 1px 6px; font-size: 0.72rem; margin-left: 6px; }
+  .sub { color: var(--text-faint); font-size: 0.78rem; }
 </style>

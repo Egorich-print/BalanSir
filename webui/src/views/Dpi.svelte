@@ -112,7 +112,7 @@
           Auto-selected bypass strategies for blocked domains (mission §7).
         </p>
         {#if dpi.discovery.domains.length === 0}
-          <p class="muted">No domains discovered yet. Report one below.</p>
+          <p class="muted">No domains discovevar(--bad) yet. Report one below.</p>
         {:else}
           <table>
             <thead>
@@ -152,26 +152,26 @@
 <style>
   .panel { padding: 4px 0; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 10px 0; }
-  .stat { background: #0f3460; border-radius: 8px; padding: 10px; }
-  .stat span { display: block; font-size: 0.8em; color: #888; margin-bottom: 4px; }
+  .stat { background: var(--border); border-radius: 8px; padding: 10px; }
+  .stat span { display: block; font-size: 0.8em; color: var(--text-muted); margin-bottom: 4px; }
   .stat b { font-size: 1.15em; }
   h3 { margin: 14px 0 6px; }
-  .muted { color: #888; }
+  .muted { color: var(--text-muted); }
   .small { font-size: 0.85em; }
   .error { color: #ff8a80; }
-  .notice { color: #4ecdc4; font-size: 0.9em; }
+  .notice { color: var(--accent); font-size: 0.9em; }
   .actions { margin: 10px 0; }
   .actions button, .discovery-notify button {
-    background: #0f3460; color: #e8ecf4; border: 1px solid #1f2a44;
+    background: var(--border); color: var(--text); border: 1px solid var(--border);
     border-radius: 6px; padding: 7px 14px; cursor: pointer;
   }
   .actions button:disabled, .discovery-notify button:disabled { opacity: 0.5; cursor: default; }
   .discovery table { width: 100%; border-collapse: collapse; font-size: 0.85em; }
-  .discovery th, .discovery td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #1f2a44; }
-  .discovery th { color: #7a8aa5; font-weight: 600; }
+  .discovery th, .discovery td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  .discovery th { color: var(--text-muted); font-weight: 600; }
   .discovery-notify { display: flex; gap: 8px; margin-top: 10px; }
   .discovery-notify input {
-    flex: 1; background: #0f1a30; color: #e8ecf4; border: 1px solid #1f2a44;
+    flex: 1; background: #0f1a30; color: var(--text); border: 1px solid var(--border);
     border-radius: 6px; padding: 7px 10px;
   }
 </style>

@@ -82,23 +82,23 @@
 <style>
   .ota-view { display: flex; flex-direction: column; gap: 16px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
-  .panel { background: #141c2e; border: 1px solid #1f2a44; border-radius: 10px; padding: 16px; }
-  .panel header { margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid #1f2a44; }
-  .panel h2 { margin: 0; font-size: 1rem; color: #4ecdc4; }
+  .panel { background: #141c2e; border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .panel header { margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+  .panel h2 { margin: 0; font-size: 1rem; color: var(--accent); }
   table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
-  td { padding: 6px 8px; border-bottom: 1px solid #1f2a44; color: #a8b6cc; }
-  td:first-child { color: #7a8aa5; min-width: 130px; }
-  td strong { color: #4ecdc4; }
+  td { padding: 6px 8px; border-bottom: 1px solid var(--border); color: var(--text); }
+  td:first-child { color: var(--text-muted); min-width: 130px; }
+  td strong { color: var(--accent); }
   .badge { padding: 2px 8px; border-radius: 4px; font-weight: 600; font-size: 0.8rem; }
-  .state-confirmed { background: #1f3d2b; color: #5fdba7; }
-  .state-pending, .state-trying { background: #3d331f; color: #f5c26b; }
-  .state-rolling_back { background: #3d1f1f; color: #ff6b6b; }
+  .state-confirmed { background: var(--ok-bg); color: #5fdba7; }
+  .state-pending, .state-trying { background: var(--warn-bg); color: var(--warn); }
+  .state-rolling_back { background: var(--bad-bg); color: var(--bad); }
   .actions { margin-top: 14px; display: flex; gap: 8px; flex-wrap: wrap; }
   .btn { padding: 8px 16px; border-radius: 6px; border: none; cursor: pointer; font-weight: 600; font-size: 0.85rem; }
-  .btn.confirm { background: #1f3d2b; color: #5fdba7; }
-  .btn.danger { background: #3d1f1f; color: #ff6b6b; }
+  .btn.confirm { background: var(--ok-bg); color: #5fdba7; }
+  .btn.danger { background: var(--bad-bg); color: var(--bad); }
   .btn:disabled { opacity: 0.5; cursor: wait; }
-  .muted { color: #7a8aa5; }
-  .error { color: #ff6b6b; }
-  .warn { color: #f5c26b; }
+  .muted { color: var(--text-muted); }
+  .error { color: var(--bad); }
+  .warn { color: var(--warn); }
 </style>

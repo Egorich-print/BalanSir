@@ -1,21 +1,26 @@
 <script>
   import { onMount, onDestroy } from 'svelte';
   import { api, subsystemEventUrl } from '../lib/api.js';
+  import Card from '../components/ui/Card.svelte';
+  import Skeleton from '../components/ui/Skeleton.svelte';
+  import EmptyState from '../components/ui/EmptyState.svelte';
 
   export let sseState;
 
   let events = [];
   let subsystemEvents = [];
   let limit = 200;
+  let historyLoading = true;
 
   async function loadHistory() {
     try {
       const list = await api.events();
-      // Backend returns { events: [...], count: N }; unwrap it.
       const arr = Array.isArray(list) ? list : (list && list.events) || [];
       events = Array.isArray(arr) ? arr.slice(-limit).reverse() : [];
     } catch (e) {
       events = [{ timestamp: Date.now() / 1000, event_type: 'error', details: `Cannot load history: ${e.message}` }];
+    } finally {
+      historyLoading = false;
     }
   }
 
@@ -53,14 +58,14 @@
     es.addEventListener('qos_drift', handleSSEMessage);
     es.addEventListener('qos_error', handleSSEMessage);
     es.addEventListener('interface_mac_changed', handleSSEMessage);
-    es.addEventListener('interface_mac_restored', handleSSEMessage);
+    es.addEventListener('interface_mac_restovar(--bad)', handleSSEMessage);
     es.addEventListener('interface_error', handleSSEMessage);
     es.addEventListener('tailscale_status_changed', handleSSEMessage);
     es.addEventListener('tailscale_reconnected', handleSSEMessage);
     es.addEventListener('tailscale_error', handleSSEMessage);
     es.addEventListener('b4_state_changed', handleSSEMessage);
     es.addEventListener('b4_adapted', handleSSEMessage);
-    es.addEventListener('b4_recovered', handleSSEMessage);
+    es.addEventListener('b4_recovevar(--bad)', handleSSEMessage);
     es.addEventListener('b4_drift', handleSSEMessage);
     es.addEventListener('b4_error', handleSSEMessage);
     es.addEventListener('xray_started', handleSSEMessage);
@@ -71,7 +76,7 @@
     es.addEventListener('vpn_pool_updated', handleSSEMessage);
     es.addEventListener('vpn_active_changed', handleSSEMessage);
     es.addEventListener('vpn_pool_error', handleSSEMessage);
-    es.addEventListener('resync_required', handleSSEMessage);
+    es.addEventListener('resync_requivar(--bad)', handleSSEMessage);
     es.onerror = () => {
       es.close();
       setTimeout(connect, reconnectDelay);
@@ -100,8 +105,7 @@
 </p>
 
 {#if subsystemEvents.length}
-  <section class="card">
-    <h3>Live subsystem events</h3>
+  <Card title="Live subsystem events">
     <div class="list">
       {#each subsystemEvents as e}
         <div class="event">
@@ -111,34 +115,32 @@
         </div>
       {/each}
     </div>
-  </section>
+  </Card>
 {/if}
 
-<section class="card">
-  <h3>Event history</h3>
-  <div class="list">
-    {#each events as e}
-      <div class="event">
-        <span class="type">{e.event_type}</span>
-        <span class="details">{e.details}</span>
-        <span class="time">{time(e.timestamp)}</span>
-      </div>
-    {:else}
-      <p class="empty">No events recorded yet</p>
-    {/each}
-  </div>
-</section>
+<Card title="Event history" loading={historyLoading}>
+  {#if events.length}
+    <div class="list">
+      {#each events as e}
+        <div class="event">
+          <span class="type">{e.event_type}</span>
+          <span class="details">{e.details}</span>
+          <span class="time">{time(e.timestamp)}</span>
+        </div>
+      {/each}
+    </div>
+  {:else}
+    <EmptyState icon="📜" title="No events recorded yet" hint="The subsystem will log events here as they happen." />
+  {/if}
+</Card>
 
 <style>
-  h2 { color: #4ecdc4; font-size: 1.05rem; }
-  .sse-line { color: #7a8aa5; font-size: 0.85rem; }
-  .sse-line span.connected { color: #4cd07d; }
-  .card { background: #16213e; border: 1px solid #0f3460; border-radius: 12px; padding: 14px; margin-bottom: 14px; }
-  .card h3 { margin: 0 0 10px; color: #4ecdc4; font-size: 0.9rem; }
+  h2 { color: var(--accent); font-size: 1.05rem; }
+  .sse-line { color: var(--text-muted); font-size: 0.85rem; }
+  .sse-line span.connected { color: var(--ok); }
   .list { max-height: 420px; overflow-y: auto; }
-  .event { padding: 7px 8px; border-bottom: 1px solid #0f3460; font-size: 0.85rem; display: flex; gap: 10px; align-items: baseline; }
-  .type { font-weight: 700; color: #4ecdc4; min-width: 130px; }
-  .details { color: #a8b6cc; flex: 1; word-break: break-all; font-family: monospace; font-size: 0.78rem; }
-  .time { color: #5a6a85; font-size: 0.75rem; white-space: nowrap; }
-  .empty { color: #5a6a85; font-size: 0.85rem; }
+  .event { padding: 7px 8px; border-bottom: 1px solid var(--border); font-size: 0.85rem; display: flex; gap: 10px; align-items: baseline; }
+  .type { font-weight: 700; color: var(--accent); min-width: 130px; }
+  .details { color: var(--text); flex: 1; word-break: break-all; font-family: monospace; font-size: 0.78rem; }
+  .time { color: var(--text-faint); font-size: 0.75rem; white-space: nowrap; }
 </style>

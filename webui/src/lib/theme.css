@@ -1,0 +1,53 @@
+/* BalanSir Design Tokens — hardware-agnostic, accessible, responsive */
+:root {
+  --bg: #0f1524;
+  --bg-card: #16213e;
+  --bg-card-hover: #1a2646;
+  --border: #1f2a44;
+  --border-strong: #2a3a5c;
+  --text: #e8ecf4;
+  --text-muted: #7a8aa5;
+  --text-faint: #5a6a85;
+  --accent: #4ecdc4;
+  --accent-weak: #123b2a;
+  --accent-strong: #2ed9a3;
+  --ok: #4cd07d;
+  --ok-bg: #1f3d2b;
+  --warn: #f5c26b;
+  --warn-bg: #3d331f;
+  --bad: #ff6b6b;
+  --bad-bg: #3d1f1f;
+  --info: #4cc9f0;
+  --info-bg: #0f3460;
+  --radius: 12px;
+  --radius-sm: 8px;
+  --shadow: 0 8px 24px rgba(0,0,0,.35);
+  --focus: 0 0 0 2px rgba(78, 205, 196, .45);
+  --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --mono: ui-monospace, Menlo, monospace;
+}
+
+/* Reset / base */
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--font); }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+:focus-visible { outline: none; box-shadow: var(--focus); border-radius: 4px; }
+
+/* Utility */
+.muted { color: var(--text-muted); }
+.faint { color: var(--text-faint); }
+.mono { font-family: var(--mono); }
+.card { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+.card:hover { border-color: var(--border-strong); }
+.badge { display:inline-block; padding:0.1rem 0.45rem; border-radius: 8px; font-size: 0.72rem; font-weight: 700; }
+.badge-healthy { background: var(--ok-bg); color: var(--ok); }
+.badge-degraded, .badge-recovering { background: var(--warn-bg); color: var(--warn); }
+.badge-blocked, .badge-fallback { background: var(--bad-bg); color: var(--bad); }
+.badge-disabled, .badge-unavailable { background: #2a2f3a; color: var(--text-muted); }
+
+/* Responsive helpers */
+@media (max-width: 720px) {
+  .hide-mobile { display: none !important; }
+  .stack-mobile { flex-direction: column !important; }
+}

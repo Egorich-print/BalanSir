@@ -1,12 +1,7 @@
 <script>
   import { onMount, onDestroy } from 'svelte';
   import { api, fmtBytes, fmtRate } from '../lib/api.js';
-
-  export let health;
-  export let snapshot;
-  export let overall;
-  export let healthError;
-  export let sseState;
+  import Card from '../components/ui/Card.svelte';
 
   let system = null;
   let refreshTimer = null;
@@ -239,7 +234,7 @@
 
   .panel {
     background: #141c2e;
-    border: 1px solid #1f2a44;
+    border: 1px solid var(--border);
     border-radius: 10px;
     padding: 16px;
   }
@@ -258,23 +253,23 @@
     justify-content: space-between;
     margin-bottom: 12px;
     padding-bottom: 8px;
-    border-bottom: 1px solid #1f2a44;
+    border-bottom: 1px solid var(--border);
   }
 
   .panel h2 {
     margin: 0;
     font-size: 1rem;
-    color: #4ecdc4;
+    color: var(--accent);
   }
 
   .subtitle {
-    color: #7a8aa5;
+    color: var(--text-muted);
     font-size: 0.85rem;
   }
 
   .usage-bar {
     height: 8px;
-    background: #1f2a44;
+    background: var(--border);
     border-radius: 4px;
     overflow: hidden;
     margin: 8px 0;
@@ -282,14 +277,14 @@
 
   .usage-fill {
     height: 100%;
-    background: linear-gradient(90deg, #4ecdc4, #4ecdc4);
+    background: linear-gradient(90deg, var(--accent), var(--accent));
     border-radius: 4px;
     transition: width 0.3s ease;
   }
 
   .usage-label {
     font-size: 0.85rem;
-    color: #7a8aa5;
+    color: var(--text-muted);
   }
 
   .cpu-load {
@@ -306,11 +301,11 @@
 
   .load-item span {
     font-size: 0.75rem;
-    color: #7a8aa5;
+    color: var(--text-muted);
   }
 
   .load-item strong {
-    color: #4ecdc4;
+    color: var(--accent);
   }
 
   .load-bars {
@@ -328,20 +323,20 @@
   .load-bar-item span {
     width: 30px;
     font-size: 0.85rem;
-    color: #7a8aa5;
+    color: var(--text-muted);
   }
 
   .load-bar {
     flex: 1;
     height: 8px;
-    background: #1f2a44;
+    background: var(--border);
     border-radius: 4px;
     overflow: hidden;
   }
 
   .load-fill {
     height: 100%;
-    background: linear-gradient(90deg, #4ecdc4, #4ecdc4);
+    background: linear-gradient(90deg, var(--accent), var(--accent));
     border-radius: 4px;
     transition: width 0.3s ease;
   }
@@ -349,7 +344,7 @@
   .uptime-value {
     font-size: 1.5rem;
     font-weight: 600;
-    color: #4ecdc4;
+    color: var(--accent);
     font-variant-numeric: tabular-nums;
   }
 
@@ -363,11 +358,11 @@
   .fs-table td {
     padding: 8px 12px;
     text-align: left;
-    border-bottom: 1px solid #1f2a44;
+    border-bottom: 1px solid var(--border);
   }
 
   .fs-table th {
-    color: #7a8aa5;
+    color: var(--text-muted);
     font-weight: 600;
     font-size: 0.8rem;
     text-transform: uppercase;
@@ -375,7 +370,7 @@
   }
 
   .fs-table td {
-    color: #e8ecf4;
+    color: var(--text);
   }
 
   .fs-table .right {
@@ -383,7 +378,7 @@
   }
 
   .fs-table tr.critical td {
-    color: #ff6b6b;
+    color: var(--bad);
   }
 
   .fs-table tr.warn td {
@@ -405,7 +400,7 @@
   }
 
   .mini-fill.critical {
-    background: #ff6b6b;
+    background: var(--bad);
   }
 
   .mini-fill.warn {
@@ -413,7 +408,7 @@
   }
 
   .mini-fill {
-    background: #4ecdc4;
+    background: var(--accent);
   }
 
   .iface-table {
@@ -426,11 +421,11 @@
   .iface-table td {
     padding: 8px 12px;
     text-align: left;
-    border-bottom: 1px solid #1f2a44;
+    border-bottom: 1px solid var(--border);
   }
 
   .iface-table th {
-    color: #7a8aa5;
+    color: var(--text-muted);
     font-weight: 600;
     font-size: 0.8rem;
     text-transform: uppercase;
@@ -442,29 +437,15 @@
   }
 
   .rate.rx {
-    color: #4ecdc4;
+    color: var(--accent);
   }
 
   .rate.tx {
-    color: #ff6b6b;
+    color: var(--bad);
   }
 
   .empty {
-    color: #7a8aa5;
-    font-size: 0.9rem;
-    padding: 12px;
-    text-align: center;
-  }
-
-  .uptime-value {
-    font-size: 1.5rem;
-    font-weight: 600;
-    color: #4ecdc4;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .empty {
-    color: #7a8aa5;
+    color: var(--text-muted);
     font-size: 0.9rem;
     padding: 12px;
     text-align: center;

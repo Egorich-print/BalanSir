@@ -76,21 +76,21 @@
 </section>
 
 <style>
-  h2 { color: #4ecdc4; font-size: 1.05rem; }
+  h2 { color: var(--accent); font-size: 1.05rem; }
   .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
   @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
-  .card { background: #16213e; border: 1px solid #0f3460; border-radius: 12px; padding: 14px; margin-bottom: 14px; }
-  .tier { font-size: 0.75rem; color: #4ecdc4; margin-left: 0.6rem; font-weight: 600; }
-  .tier.muted { color: #7a8aa5; font-weight: 400; }
+  .card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 14px; }
+  .tier { font-size: 0.75rem; color: var(--accent); margin-left: 0.6rem; font-weight: 600; }
+  .tier.muted { color: var(--text-muted); font-weight: 400; }
   .caps { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-  .caps td, .caps th { text-align: left; padding: 4px 8px 4px 0; border-bottom: 1px solid #0f3460; }
+  .caps td, .caps th { text-align: left; padding: 4px 8px 4px 0; border-bottom: 1px solid var(--border); }
   .cap { font-weight: 700; }
   .cap.ok { color: #5fdba7; }
-  .cap.warn { color: #f5c26b; }
-  .cap.no { color: #ff6b6b; }
-  .card h3 { margin: 0 0 10px; color: #4ecdc4; font-size: 0.9rem; }
-  .raw { background: #0f1524; border-radius: 8px; padding: 12px; font-size: 0.76rem; overflow-x: auto; color: #9fb0cc; max-height: 480px; overflow-y: auto; }
+  .cap.warn { color: var(--warn); }
+  .cap.no { color: var(--bad); }
+  .card h3 { margin: 0 0 10px; color: var(--accent); font-size: 0.9rem; }
+  .raw { background: var(--bg); border-radius: 8px; padding: 12px; font-size: 0.76rem; overflow-x: auto; color: var(--text-muted); max-height: 480px; overflow-y: auto; }
   .metrics { white-space: pre-wrap; }
-  .err { color: #ff6b6b; font-size: 0.85rem; }
-  .mini { background: #1f2a44; color: #9fb0cc; border: none; border-radius: 4px; padding: 2px 8px; font-size: 0.72rem; cursor: pointer; margin-left: 8px; }
+  .err { color: var(--bad); font-size: 0.85rem; }
+  .mini { background: var(--border); color: var(--text-muted); border: none; border-radius: 4px; padding: 2px 8px; font-size: 0.72rem; cursor: pointer; margin-left: 8px; }
 </style>

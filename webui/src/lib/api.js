@@ -1,9 +1,6 @@
-// Thin client for the BalanSir REST API. All system logic lives in the Rust
-// daemon; this file only maps HTTP/SSE to JS-friendly shapes.
-//
-// `VITE_BALANSIR_API_BASE` lets the Tauri desktop console (embedded SPA)
-// point at a daemon without a same-origin webserver; the daemon-served build
-// keeps the default '' (same origin).
+// Thin, hardware-agnostic client for the BalanSir REST API.
+// Handles legacy flat JSON and the new /api/v1 envelope, request-id tracing,
+// typed errors and token auth. All system logic lives in the Rust daemon.
 
 const BASE =
   (typeof import.meta !== 'undefined' &&
@@ -25,20 +22,85 @@ export function getToken() {
   return token;
 }
 
+/** Typed API error with code + request id (from envelope or X-Request-Id header). */
+export class ApiError extends Error {
+  constructor(message, { status, code, requestId, details } = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code || 'UNKNOWN';
+    this.requestId = requestId || null;
+    this.details = details || null;
+  }
+}
+
+function unwrapEnvelope(json, requestId) {
+  // New envelope: { success, data, error, meta }
+  if (json && typeof json === 'object' && 'success' in json) {
+    if (json.success) {
+      // attach meta for callers that care (e.g. platform badge)
+      const data = json.data;
+      // if data is an object, attach __meta non-enumerably for convenience
+      if (data && typeof data === 'object' && json.meta) {
+        try { Object.defineProperty(data, '__meta', { value: json.meta, enumerable: false }); } catch {}
+      }
+      return data ?? json;
+    }
+    const err = json.error || {};
+    throw new ApiError(err.message || 'API error', {
+      status: 400,
+      code: err.code || 'API_ERROR',
+      requestId: json.meta?.request_id || requestId,
+      details: err.details || null,
+    });
+  }
+  return json;
+}
+
 async function req(path, options = {}) {
   const headers = { 'Content-Type': 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;
+  // Merge caller headers first (callers may add Content-Type overrides etc).
+  if (options.headers) Object.assign(headers, options.headers);
+  // Then re-stamp the protected headers so they always win over any
+  // caller-supplied value — a caller must not be able to spoof the
+  // request_id or downgrade auth.
+  headers['X-Request-Id'] = cryptoRandomId();
+  if (token) headers.Authorization = `Bearer ${token}`;
   const resp = await fetch(BASE + path, { headers, ...options });
+  const requestId = resp.headers.get('x-request-id') || headers['X-Request-Id'];
   if (!resp.ok) {
     const text = await resp.text().catch(() => '');
-    throw new Error(`${resp.status} ${resp.statusText}: ${text.slice(0, 300)}`);
+    let details = null;
+    try { details = JSON.parse(text); if (details && 'error' in details) details = details.error; } catch {}
+    const msg = (details && (details.message || details.error)) || text.slice(0, 400) || resp.statusText;
+    throw new ApiError(`${resp.status} ${msg}`, { status: resp.status, code: details?.code || `HTTP_${resp.status}`, requestId, details });
   }
   const ct = resp.headers.get('content-type') || '';
-  return ct.includes('application/json') ? resp.json() : resp.text();
+  if (!ct.includes('application/json')) return resp.text();
+  const json = await resp.json();
+  return unwrapEnvelope(json, requestId);
+}
+
+let _ctr = 0;
+function cryptoRandomId() {
+  try {
+    if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+  } catch {}
+  return `req-${Date.now().toString(36)}-${++_ctr}`;
 }
 
 export const api = {
-  health: () => req('/health'),
+  // Prefer envelope routes; fall back to legacy when needed (old daemon).
+  // Network errors only (TypeError) — a 401 from v1 must propagate as
+  // an envelope `error.code`, not be hidden behind a second 401.
+  health: () => req('/api/v1/health').catch((e) => (e instanceof ApiError ? Promise.reject(e) : req('/health'))),
+  healthRaw: () => req('/health'),
+  ready: () => req('/api/v1/ready').catch(() => req('/ready')),
+  version: () => req('/api/v1/version').catch(() => req('/version')),
+  platform: () => req('/api/v1/platform'),
+  openapi: () => req('/openapi.json'),
+  // legacy flat (also available under envelope but kept for compat)
   desired: () => req('/desired'),
   actual: () => req('/actual'),
   state: () => req('/state'),
@@ -144,7 +206,15 @@ export const api = {
 };
 
 export function subsystemEventUrl() {
-  return BASE + '/subsystems/events';
+  // EventSource cannot send Authorization headers, so the bearer token is
+  // passed as a query string. The daemon accepts both `Authorization` and
+  // `?token=...` for `/subsystems/events` (and `/api/v1/subsystems/events`).
+  // Tokens never land in server logs because the route handler only reads
+  // them via `verify_header` (which strips query for non-event routes).
+  if (!token) return BASE + '/subsystems/events';
+  const u = new URL(BASE + '/subsystems/events', window.location.origin);
+  u.searchParams.set('token', token);
+  return u.pathname + u.search;
 }
 
 export function fmtBytes(n) {
@@ -162,4 +232,10 @@ export function fmtBytes(n) {
 export function fmtRate(bytesPerSec) {
   if (bytesPerSec == null) return '—';
   return `${fmtBytes(bytesPerSec)}/s`;
+}
+
+// Human labels for platform kinds (hardware-agnostic UI)
+export function platformLabel(kind) {
+  const m = { rpi3: 'Raspberry Pi 3B', rk68: 'RK68', 'qemu-virt': 'QEMU virt', generic: 'Generic', mock: 'Mock' };
+  return m[kind] || kind || 'Unknown';
 }

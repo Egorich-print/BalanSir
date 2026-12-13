@@ -27,7 +27,7 @@
     notice = '';
     try {
       await api.reconcile();
-      notice = 'Reconciliation triggered';
+      notice = 'Reconciliation triggevar(--bad)';
       await load();
     } catch (e) {
       notice = `Reconcile failed: ${e.message}`;
@@ -45,7 +45,7 @@
 
 <div class="grid">
   <section class="card">
-    <h3>Desired state ({desired ? desired.rule_count : '…'} rules)</h3>
+    <h3>Desivar(--bad) state ({desired ? desired.rule_count : '…'} rules)</h3>
     {#if desired && desired.error}
       <p class="err">{desired.error}</p>
     {/if}
@@ -96,18 +96,18 @@
 {/if}
 
 <style>
-  h2 { color: #4ecdc4; font-size: 1.05rem; }
+  h2 { color: var(--accent); font-size: 1.05rem; }
   .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
   @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
-  .card { background: #16213e; border: 1px solid #0f3460; border-radius: 12px; padding: 14px; margin-bottom: 14px; overflow-x: auto; }
-  .card h3 { margin: 0 0 10px; color: #4ecdc4; font-size: 0.9rem; }
+  .card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 14px; overflow-x: auto; }
+  .card h3 { margin: 0 0 10px; color: var(--accent); font-size: 0.9rem; }
   table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
-  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid #0f3460; white-space: nowrap; }
-  th { color: #7a8aa5; font-size: 0.72rem; text-transform: uppercase; }
-  .empty { color: #5a6a85; font-size: 0.85rem; }
-  .err { color: #ff6b6b; font-size: 0.85rem; }
-  .notice { color: #4cd07d; font-size: 0.85rem; }
-  button { background: #4ecdc4; color: #0f1524; border: none; border-radius: 6px; padding: 8px 16px; font-weight: 700; cursor: pointer; margin-top: 10px; }
+  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { color: var(--text-muted); font-size: 0.72rem; text-transform: uppercase; }
+  .empty { color: var(--text-faint); font-size: 0.85rem; }
+  .err { color: var(--bad); font-size: 0.85rem; }
+  .notice { color: var(--ok); font-size: 0.85rem; }
+  button { background: var(--accent); color: var(--bg); border: none; border-radius: 6px; padding: 8px 16px; font-weight: 700; cursor: pointer; margin-top: 10px; }
   button:disabled { opacity: 0.5; cursor: default; }
-  .raw { background: #0f1524; border-radius: 8px; padding: 12px; font-size: 0.78rem; overflow-x: auto; color: #9fb0cc; }
+  .raw { background: var(--bg); border-radius: 8px; padding: 12px; font-size: 0.78rem; overflow-x: auto; color: var(--text-muted); }
 </style>

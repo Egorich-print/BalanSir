@@ -167,32 +167,32 @@
 
 <style>
   .status-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
-  .reason { background: #16203a; color: #9fb0cc; padding: 4px 10px; border-radius: 12px; font-size: 0.8rem; }
-  .panel { background: #131c30; border: 1px solid #1f2a44; border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
-  .panel h3 { margin: 0 0 10px; color: #4ecdc4; font-size: 0.95rem; }
+  .reason { background: #16203a; color: var(--text-muted); padding: 4px 10px; border-radius: 12px; font-size: 0.8rem; }
+  .panel { background: #131c30; border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
+  .panel h3 { margin: 0 0 10px; color: var(--accent); font-size: 0.95rem; }
   .kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 0 0 12px; font-size: 0.9rem; }
-  .kv dt { color: #7a8aa5; }
+  .kv dt { color: var(--text-muted); }
   .kv dd { margin: 0; }
   table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-  th { text-align: left; color: #7a8aa5; padding: 6px 8px; border-bottom: 1px solid #1f2a44; }
+  th { text-align: left; color: var(--text-muted); padding: 6px 8px; border-bottom: 1px solid var(--border); }
   td { padding: 6px 8px; border-bottom: 1px solid #16203a; }
   .state { padding: 2px 8px; border-radius: 10px; font-size: 0.75rem; }
   .health { padding: 2px 8px; border-radius: 10px; font-size: 0.75rem; font-weight: 700; }
-  .health-direct, .health-unknown { background: #123b2a; color: #4cd07d; }
+  .health-direct, .health-unknown { background: var(--ok-bg); color: var(--ok); }
   .health-degraded { background: #3b3a12; color: #e8d44c; }
-  .health-interfered, .health-blocked { background: #3a1513; color: #ff9c9c; }
-  .signals { font-size: 0.76rem; color: #9fb0cc; white-space: nowrap; }
-  .state-recovered, .state-idle { background: #123b2a; color: #4cd07d; }
-  .state-observing, .state-monitoring { background: #26344f; color: #9fb0cc; }
+  .health-interfered, .health-blocked { background: var(--bad-bg); color: #ff9c9c; }
+  .signals { font-size: 0.76rem; color: var(--text-muted); white-space: nowrap; }
+  .state-recovered, .state-idle { background: var(--ok-bg); color: var(--ok); }
+  .state-observing, .state-monitoring { background: #26344f; color: var(--text-muted); }
   .state-adapting { background: #3b3a12; color: #e8d44c; }
-  .state-fallback { background: #3a2a12; color: #e8a44c; }
-  .state-strictfail { background: #3a1513; color: #ff9c9c; }
-  .muted { color: #7a8aa5; }
+  .state-fallback { background: #3a2a12; color: var(--warn); }
+  .state-strictfail { background: var(--bad-bg); color: #ff9c9c; }
+  .muted { color: var(--text-muted); }
   .err { color: #ff9c9c; font-size: 0.85rem; }
-  .ok { color: #4cd07d; font-size: 0.85rem; }
+  .ok { color: var(--ok); font-size: 0.85rem; }
   ul.why { margin: 0; padding-left: 1rem; font-size: 0.8rem; color: #e8d44c; }
   .btn {
-    background: #1e5c3d; color: #e8ecf4; border: 1px solid #2a7a52;
+    background: #1e5c3d; color: var(--text); border: 1px solid #2a7a52;
     padding: 7px 14px; border-radius: 8px; cursor: pointer; font-size: 0.85rem;
   }
   .btn:hover { background: #26734a; }
