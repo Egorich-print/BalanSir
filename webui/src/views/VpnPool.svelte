@@ -9,6 +9,20 @@
 
   $: vpn = snapshot ? snapshot.vpn_pool : null;
   $: profiles = (vpn && vpn.profiles) || [];
+  // M9 G2: last probe verdict per profile (level + reason), when available.
+  $: probeBy = new Map(
+    ((vpn && vpn.probe_details) || []).map((d) => [d.profile_id, d])
+  );
+
+  const VERDICT_LABEL = {
+    unreachable: 'L1 unreachable',
+    tcp_reachable: 'L1 reachable',
+    handshake_timeout: 'L2 timeout',
+    handshake_failed: 'L2 rejected',
+    server_closed: 'server closed',
+    protocol_mismatch: 'protocol mismatch',
+    healthy: 'protocol alive',
+  };
 
   const STATE_LABEL = {
     Unknown: 'Unknown',
@@ -159,6 +173,12 @@
             <td>
               {p.label || shortId(p.profile_id)}
               <span class="muted tag">{shortId(p.profile_id)}</span>
+              {#if probeBy.get(p.profile_id)}
+                <div class="muted tag">
+                  {VERDICT_LABEL[probeBy.get(p.profile_id).verdict] || probeBy.get(p.profile_id).verdict}
+                  — {probeBy.get(p.profile_id).reason}
+                </div>
+              {/if}
             </td>
             <td>{p.latency_ms != null ? `${Math.round(p.latency_ms)} ms` : '—'}</td>
             <td>{p.availability != null ? `${Math.round(p.availability * 100)}%` : '—'}</td>
