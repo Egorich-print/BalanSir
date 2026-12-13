@@ -15,6 +15,27 @@
   $: status = tailscaleStatus(snapshot);
   $: ts = snapshot && snapshot.tailscale ? snapshot.tailscale : null;
 
+  let exitNodeEnabled = false;
+  let exitNodeError = '';
+
+  async function toggleExitNode() {
+    busy = true;
+    exitNodeError = '';
+    try {
+      exitNodeEnabled = !exitNodeEnabled;
+      const r = await api.tailscaleRoutes([], exitNodeEnabled);
+      if (!r.ok) {
+        exitNodeError = r.detail || 'failed';
+        exitNodeEnabled = !exitNodeEnabled;
+      }
+    } catch (e) {
+      exitNodeError = e.message || 'failed';
+      exitNodeEnabled = !exitNodeEnabled;
+    } finally {
+      busy = false;
+    }
+  }
+
   async function run(fn, okMsg) {
     busy = true;
     notice = '';
@@ -69,6 +90,19 @@
   </section>
 
   {#if ts.status.installed}
+    <section class="controls">
+      <h3>Exit Node</h3>
+      <div class="row">
+        <button
+          class:active={exitNodeEnabled}
+          on:click={toggleExitNode}
+          disabled={busy}
+        >{exitNodeEnabled ? '✓ Exit node ACTIVE' : 'Enable exit node'}</button>
+        {#if exitNodeError}<span class="err">{exitNodeError}</span>{/if}
+      </div>
+      <p class="hint">Advertises this device as a Tailscale exit node. Tailnet traffic exits through eth0 with NAT and B4/DPI policy.</p>
+    </section>
+
     <section class="controls">
       <h3>Controls</h3>
       <div class="row">
