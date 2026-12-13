@@ -15,6 +15,7 @@ import Dashboard from './views/Dashboard.svelte';
   import Policy from './views/Policy.svelte';
   import Events from './views/Events.svelte';
   import Diagnostics from './views/Diagnostics.svelte';
+  import Dns from './views/Dns.svelte';
   import System from './views/System.svelte';
   import Ota from './views/Ota.svelte';
 
@@ -38,6 +39,7 @@ import Dashboard from './views/Dashboard.svelte';
 
   const views = [
     { id: 'dashboard', label: 'Dashboard', component: Dashboard },
+    { id: 'dns', label: 'DNS / Connections', component: Dns },
     { id: 'network', label: 'Network', component: Network },
     { id: 'policy', label: 'Policy', component: Policy },
     { id: 'qos', label: 'QoS', component: Qos },
