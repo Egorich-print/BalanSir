@@ -46,12 +46,12 @@
   load().then(startAutoRefresh);
 </script>
 
+<svelte:head><title>DNS / Connections — BalanSir</title></svelte:head>
+
 {#if loading}
   <p class="loading">Loading DNS data…</p>
 {:else if error}
   <p class="error">{error}</p>
-{:else if data}
-  <svelte:head><title>DNS / Connections — BalanSir</title></svelte:head>
 
   <h1>DNS & Connections</h1>
 
