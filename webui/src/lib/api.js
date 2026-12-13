@@ -125,6 +125,7 @@ export const api = {
       body: JSON.stringify({ mac: newMac }),
     }),
 
+  dnsDashboard: (params) => req('/dns/dashboard' + (params || '')),
   tailscale: () => req('/tailscale'),
   tailscaleUp: (authKey) =>
     req('/tailscale/up', {

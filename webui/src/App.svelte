@@ -15,6 +15,8 @@ import Dashboard from './views/Dashboard.svelte';
   import Policy from './views/Policy.svelte';
   import Events from './views/Events.svelte';
   import Diagnostics from './views/Diagnostics.svelte';
+  import Wifi from './views/Wifi.svelte';
+  import Mptcp from './views/Mptcp.svelte';
   import Dns from './views/Dns.svelte';
   import System from './views/System.svelte';
   import Ota from './views/Ota.svelte';
